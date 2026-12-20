@@ -1,0 +1,133 @@
+"""Pydantic request and response schemas for Phase 1 APIs."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from durableagent.models import RunStatus, StepStatus, StepType
+
+
+class BudgetConfig(BaseModel):
+    """Execution limits configured on an AgentDefinition."""
+
+    max_steps: int = Field(default=20, ge=1)
+    max_tokens: int = Field(default=100000, ge=1)
+    max_cost_usd: float = Field(default=1.0, ge=0.0)
+
+
+class BudgetUsage(BaseModel):
+    """Cumulative resource consumption recorded on a Run."""
+
+    steps: int = Field(default=0, ge=0)
+    tokens: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+
+
+class AgentDefinitionCreate(BaseModel):
+    """Payload to create a new AgentDefinition."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    description: str | None = None
+    system_prompt: str = Field(..., min_length=1)
+    allowed_tools: list[str] = Field(default_factory=list)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    model: str | None = Field(default=None, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+    @field_validator("system_prompt")
+    @classmethod
+    def validate_system_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("system_prompt must not be blank")
+        return value
+
+    @field_validator("allowed_tools")
+    @classmethod
+    def validate_allowed_tools(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for tool in values:
+            stripped = tool.strip()
+            if not stripped:
+                raise ValueError("allowed_tools entries must not be blank")
+            if stripped not in seen:
+                seen.add(stripped)
+                cleaned.append(stripped)
+        return cleaned
+
+
+class AgentDefinitionRead(BaseModel):
+    """Serialized AgentDefinition returned by the API."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    name: str
+    description: str | None
+    system_prompt: str
+    allowed_tools: list[str]
+    budget: BudgetConfig
+    model: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class StepRead(BaseModel):
+    """Serialized Step belonging to a Run."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    seq: int
+    type: StepType
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    status: StepStatus
+    attempt: int
+    idempotency_key: str
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+
+
+class RunCreate(BaseModel):
+    """Payload to start (create) a new Run for an AgentDefinition."""
+
+    agent_definition_id: uuid.UUID
+    input: dict[str, Any]
+
+
+class RunSummaryRead(BaseModel):
+    """Run metadata without expanded step logs."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    agent_definition_id: uuid.UUID
+    status: RunStatus
+    input: dict[str, Any]
+    output: dict[str, Any] | None
+    budget_used: BudgetUsage
+    error: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RunRead(RunSummaryRead):
+    """Full Run details including ordered execution steps."""
+
+    steps: list[StepRead] = Field(default_factory=list)
