@@ -1,0 +1,31 @@
+"""Application settings loaded from environment variables."""
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for DurableAgent."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = (
+        "postgresql+psycopg://durableagent:durableagent@localhost:5432/durableagent"
+    )
+    llm_base_url: str = "http://localhost:8000/v1"
+    llm_api_key: str = "replace-with-your-gateway-key"
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = 60.0
+    app_env: str = "development"
+    log_level: str = "INFO"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()
