@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     llm_api_key: str = "replace-with-your-gateway-key"
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = 60.0
+    llm_input_cost_per_1k_usd: float = 0.0
+    llm_output_cost_per_1k_usd: float = 0.0
+    llm_retry_max_attempts: int = 3
+    tool_retry_max_attempts: int = 3
+    retry_base_delay_seconds: float = 0.5
+    retry_max_delay_seconds: float = 30.0
+    retry_jitter_ratio: float = 0.2
     web_fetch_allowlist: str = ""
     worker_id: str = ""
     worker_poll_interval_seconds: float = 0.5
