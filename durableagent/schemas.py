@@ -121,6 +121,9 @@ class RunSummaryRead(BaseModel):
     output: dict[str, Any] | None
     budget_used: BudgetUsage
     error: str | None
+    lease_owner: str | None = None
+    lease_expires_at: datetime | None = None
+    heartbeat_at: datetime | None = None
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime

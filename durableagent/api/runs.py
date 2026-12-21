@@ -8,12 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from durableagent.config import get_settings
 from durableagent.db import get_db
 from durableagent.llm import LLMGatewayClient, get_llm_client
 from durableagent.models import AgentDefinition, Run, RunStatus, default_budget_used
-from durableagent.runner import AgentRunner, RunNotFoundError, RunStateError
+from durableagent.runner import AgentRunner, LeaseLostError, RunNotFoundError, RunStateError
 from durableagent.schemas import RunCreate, RunRead, RunSummaryRead
 from durableagent.tools import ToolRegistry, get_tool_registry
+from durableagent.worker import claim_run_by_id
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -90,16 +92,26 @@ def execute_run(
     llm_client: LLMGatewayClient = Depends(get_llm_client),
     registry: ToolRegistry = Depends(get_tool_registry),
 ) -> Run:
-    """Execute a pending run using the configured LLM Gateway and tool registry."""
-    runner = AgentRunner(db=db, llm_client=llm_client, registry=registry)
+    """Claim and execute a pending run synchronously using a row-level lease."""
+    settings = get_settings()
+    lease_owner = f"api-{uuid.uuid4().hex[:8]}"
     try:
-        return runner.execute_run(run_id)
+        claimed = claim_run_by_id(
+            db,
+            run_id,
+            lease_owner,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+        if claimed is None:
+            raise RunNotFoundError(f"Run {run_id} not found")
+        runner = AgentRunner(db=db, llm_client=llm_client, registry=registry)
+        return runner.execute_run(run_id, lease_owner=lease_owner)
     except RunNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except RunStateError as exc:
+    except (RunStateError, LeaseLostError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
