@@ -21,8 +21,17 @@ class Settings(BaseSettings):
     llm_api_key: str = "replace-with-your-gateway-key"
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = 60.0
+    web_fetch_allowlist: str = ""
     app_env: str = "development"
     log_level: str = "INFO"
+
+    def parsed_web_fetch_allowlist(self) -> list[str]:
+        """Parse comma-separated hostnames allowed for the web_fetch tool."""
+        return [
+            entry.strip().lower().rstrip(".")
+            for entry in self.web_fetch_allowlist.split(",")
+            if entry.strip()
+        ]
 
 
 @lru_cache(maxsize=1)

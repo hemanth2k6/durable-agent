@@ -28,6 +28,7 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-replace-with-your-gateway-key}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      WEB_FETCH_ALLOWLIST: ${WEB_FETCH_ALLOWLIST:-}
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     extra_hosts:
