@@ -12,6 +12,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -52,6 +53,14 @@ class StepStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class ToolEffectStatus(StrEnum):
+    """Lifecycle states for a recorded side-effecting tool idempotency entry."""
+
+    CLAIMED = "claimed"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 def default_budget() -> dict[str, Any]:
@@ -110,6 +119,7 @@ class Run(Base):
             "status IN ('pending', 'running', 'completed', 'failed', 'cancelled')",
             name="status",
         ),
+        Index("ix_runs_status_lease_expires_at", "status", "lease_expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -128,6 +138,15 @@ class Run(Base):
         JSONType, nullable=False, default=default_budget_used
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -197,3 +216,43 @@ class Step(Base):
     )
 
     run: Mapped[Run] = relationship(back_populates="steps")
+
+
+class ToolEffect(Base):
+    """Idempotency ledger guaranteeing side-effecting tools never execute twice."""
+
+    __tablename__ = "tool_effects"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('claimed', 'completed', 'failed')",
+            name="status",
+        ),
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    step_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("steps.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tool_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default=ToolEffectStatus.CLAIMED.value
+    )
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
