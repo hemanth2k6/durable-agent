@@ -1,11 +1,13 @@
-"""Durable agent execution loop with write-ahead steps, replay, and idempotency."""
+"""Durable execution loop with budgets, retries, dead-letter, approvals, and cancellation."""
 
 from __future__ import annotations
 
 import copy
 import json
+import random
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select, update
@@ -13,9 +15,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload
 
+from durableagent.config import get_settings
 from durableagent.llm import LLMGatewayClient
 from durableagent.models import (
     AgentDefinition,
+    ApprovalStatus,
     Run,
     RunStatus,
     Step,
@@ -23,6 +27,11 @@ from durableagent.models import (
     StepType,
     ToolEffect,
     ToolEffectStatus,
+)
+from durableagent.retry import (
+    RetryPolicy,
+    is_transient_llm_error,
+    is_transient_tool_error,
 )
 from durableagent.tools.registry import (
     ToolError,
@@ -39,7 +48,7 @@ class RunNotFoundError(Exception):
 
 
 class RunStateError(Exception):
-    """Raised when a Run cannot be executed in its current state."""
+    """Raised when a Run cannot be executed or transitioned in its current state."""
 
 
 class LeaseLostError(Exception):
@@ -54,11 +63,25 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _budget_used(steps: int, tokens: int, cost_usd: float = 0.0) -> dict[str, Any]:
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _budget_used(
+    steps: int,
+    tokens: int,
+    cost_usd: float,
+    elapsed_seconds: float,
+) -> dict[str, Any]:
     return {
         "steps": steps,
         "tokens": tokens,
-        "cost_usd": cost_usd,
+        "cost_usd": round(cost_usd, 10),
+        "elapsed_seconds": round(max(0.0, elapsed_seconds), 6),
     }
 
 
@@ -95,41 +118,136 @@ def _parse_tool_arguments(raw_arguments: str) -> tuple[dict[str, Any] | None, st
 
 
 class AgentRunner:
-    """Executes or resumes a Run with replayable steps and tool idempotency."""
+    """Executes or resumes a Run with replay, idempotency, budgets, retries, and approvals."""
 
     def __init__(
         self,
         db: Session,
         llm_client: LLMGatewayClient,
         registry: ToolRegistry,
+        *,
+        llm_retry_policy: RetryPolicy | None = None,
+        tool_retry_policy: RetryPolicy | None = None,
+        input_cost_per_1k_usd: float | None = None,
+        output_cost_per_1k_usd: float | None = None,
+        clock: Callable[[], datetime] | None = None,
+        rng: Callable[[], float] | None = None,
     ) -> None:
+        settings = get_settings()
         self.db = db
         self.llm_client = llm_client
         self.registry = registry
+        self.llm_retry_policy = llm_retry_policy or RetryPolicy(
+            max_attempts=settings.llm_retry_max_attempts,
+            base_delay_seconds=settings.retry_base_delay_seconds,
+            max_delay_seconds=settings.retry_max_delay_seconds,
+            jitter_ratio=settings.retry_jitter_ratio,
+        )
+        self.tool_retry_policy = tool_retry_policy or RetryPolicy(
+            max_attempts=settings.tool_retry_max_attempts,
+            base_delay_seconds=settings.retry_base_delay_seconds,
+            max_delay_seconds=settings.retry_max_delay_seconds,
+            jitter_ratio=settings.retry_jitter_ratio,
+        )
+        self.input_cost_per_1k_usd = (
+            settings.llm_input_cost_per_1k_usd
+            if input_cost_per_1k_usd is None
+            else input_cost_per_1k_usd
+        )
+        self.output_cost_per_1k_usd = (
+            settings.llm_output_cost_per_1k_usd
+            if output_cost_per_1k_usd is None
+            else output_cost_per_1k_usd
+        )
+        self._clock = clock or _utcnow
+        self._rng = rng or random.random
+
+    def _elapsed_seconds(self, started_at: datetime) -> float:
+        now = _as_utc(self._clock())
+        start = _as_utc(started_at)
+        assert now is not None and start is not None
+        return max(0.0, (now - start).total_seconds())
+
+    def _compute_turn_cost_usd(self, usage: Any, total_tokens: int) -> float:
+        if usage is not None:
+            for attr in ("cost_usd", "cost"):
+                val = getattr(usage, attr, None)
+                if val is None and isinstance(getattr(usage, "model_extra", None), dict):
+                    val = usage.model_extra.get(attr)
+                if isinstance(val, (int, float)) and val >= 0:
+                    return float(val)
+
+            prompt_tokens = getattr(usage, "prompt_tokens", None)
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            if prompt_tokens is not None or completion_tokens is not None:
+                in_tok = int(prompt_tokens or 0)
+                out_tok = int(completion_tokens or 0)
+                return (
+                    in_tok * self.input_cost_per_1k_usd
+                    + out_tok * self.output_cost_per_1k_usd
+                ) / 1000.0
+
+        return (total_tokens * self.input_cost_per_1k_usd) / 1000.0
+
+    def _check_budget_exceeded(
+        self,
+        agent_budget: dict[str, Any],
+        *,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+        before_new_step: bool,
+    ) -> str | None:
+        max_steps = int(agent_budget.get("max_steps", 20))
+        max_tokens = int(agent_budget.get("max_tokens", 100000))
+        max_cost_usd = float(agent_budget.get("max_cost_usd", 1.0))
+        raw_wall_clock = agent_budget.get("max_wall_clock_seconds")
+        max_wall_clock = float(raw_wall_clock) if raw_wall_clock is not None else None
+
+        elapsed = self._elapsed_seconds(started_at)
+        if max_wall_clock is not None and elapsed >= max_wall_clock:
+            return f"Exceeded max_wall_clock_seconds ({max_wall_clock})"
+        if before_new_step and steps >= max_steps:
+            return f"Exceeded max_steps ({max_steps})"
+        if tokens > max_tokens or (before_new_step and max_tokens > 0 and tokens >= max_tokens):
+            return f"Exceeded max_tokens ({max_tokens})"
+        if cost_usd > max_cost_usd or (
+            before_new_step and max_cost_usd > 0 and cost_usd >= max_cost_usd
+        ):
+            return f"Exceeded max_cost_usd ({max_cost_usd})"
+        return None
 
     def _reload_run(self, run_id: uuid.UUID) -> Run:
         self.db.expire_all()
         stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == run_id)
         return self.db.scalars(stmt).one()
 
-    def _assert_lease_held(self, run_id: uuid.UUID, lease_owner: str | None) -> None:
-        if lease_owner is None:
-            return
-        stmt = (
-            select(Run.status, Run.lease_owner)
-            .where(Run.id == run_id)
-            .with_for_update()
+    def _assert_lease_and_read_cancel(
+        self,
+        run_id: uuid.UUID,
+        lease_owner: str | None,
+    ) -> bool:
+        stmt = select(Run.status, Run.lease_owner, Run.cancel_requested).where(
+            Run.id == run_id
         )
+        if lease_owner is not None:
+            stmt = stmt.with_for_update()
         row = self.db.execute(stmt).first()
-        if (
-            row is None
-            or row.status != RunStatus.RUNNING.value
-            or row.lease_owner != lease_owner
-        ):
+        if row is None or row.status != RunStatus.RUNNING.value:
+            self.db.rollback()
+            raise LeaseLostError(f"Lease lost for run {run_id}")
+        if lease_owner is not None and row.lease_owner != lease_owner:
             self.db.rollback()
             raise LeaseLostError(
                 f"Lease lost for run {run_id} (expected owner '{lease_owner}')"
             )
+        return bool(row.cancel_requested)
+
+    def _assert_lease_held(self, run_id: uuid.UUID, lease_owner: str | None) -> None:
+        if lease_owner is None:
+            return
+        self._assert_lease_and_read_cancel(run_id, lease_owner)
 
     def _update_budget_used(
         self,
@@ -138,14 +256,21 @@ class AgentRunner:
         lease_owner: str | None,
         steps: int,
         tokens: int,
+        cost_usd: float,
+        started_at: datetime,
     ) -> None:
         stmt = update(Run).where(Run.id == run_id, Run.status == RunStatus.RUNNING.value)
         if lease_owner is not None:
             stmt = stmt.where(Run.lease_owner == lease_owner)
         result = self.db.execute(
             stmt.values(
-                budget_used=_budget_used(steps, tokens),
-                updated_at=_utcnow(),
+                budget_used=_budget_used(
+                    steps,
+                    tokens,
+                    cost_usd,
+                    self._elapsed_seconds(started_at),
+                ),
+                updated_at=self._clock(),
             )
         )
         if result.rowcount != 1:
@@ -153,6 +278,54 @@ class AgentRunner:
             raise LeaseLostError(
                 f"Lease lost for run {run_id} while updating budget_used"
             )
+
+    def _terminate_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        status: str,
+        lease_owner: str | None,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+        output: dict[str, Any] | None = None,
+        error: str | None = None,
+        dead_letter_reason: str | None = None,
+    ) -> Run:
+        now = self._clock()
+        stmt = update(Run).where(Run.id == run_id, Run.status == RunStatus.RUNNING.value)
+        if lease_owner is not None:
+            stmt = stmt.where(Run.lease_owner == lease_owner)
+        values: dict[str, Any] = {
+            "status": status,
+            "budget_used": _budget_used(
+                steps,
+                tokens,
+                cost_usd,
+                self._elapsed_seconds(started_at),
+            ),
+            "finished_at": now,
+            "lease_owner": None,
+            "lease_expires_at": None,
+            "next_attempt_at": None,
+            "updated_at": now,
+        }
+        if output is not None:
+            values["output"] = output
+        if error is not None:
+            values["error"] = error
+        if dead_letter_reason is not None:
+            values["dead_letter_reason"] = dead_letter_reason
+
+        result = self.db.execute(stmt.values(**values))
+        if result.rowcount != 1:
+            self.db.rollback()
+            raise LeaseLostError(
+                f"Lease lost for run {run_id} while transitioning to '{status}'"
+            )
+        self.db.commit()
+        return self._reload_run(run_id)
 
     def _complete_run(
         self,
@@ -162,29 +335,19 @@ class AgentRunner:
         output: dict[str, Any],
         steps: int,
         tokens: int,
+        cost_usd: float,
+        started_at: datetime,
     ) -> Run:
-        now = _utcnow()
-        stmt = update(Run).where(Run.id == run_id, Run.status == RunStatus.RUNNING.value)
-        if lease_owner is not None:
-            stmt = stmt.where(Run.lease_owner == lease_owner)
-        result = self.db.execute(
-            stmt.values(
-                status=RunStatus.COMPLETED.value,
-                output=output,
-                budget_used=_budget_used(steps, tokens),
-                finished_at=now,
-                lease_owner=None,
-                lease_expires_at=None,
-                updated_at=now,
-            )
+        return self._terminate_run(
+            run_id,
+            status=RunStatus.COMPLETED.value,
+            lease_owner=lease_owner,
+            output=output,
+            steps=steps,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
         )
-        if result.rowcount != 1:
-            self.db.rollback()
-            raise LeaseLostError(
-                f"Lease lost for run {run_id} while completing run"
-            )
-        self.db.commit()
-        return self._reload_run(run_id)
 
     def _fail_run(
         self,
@@ -194,17 +357,139 @@ class AgentRunner:
         lease_owner: str | None,
         steps: int,
         tokens: int,
+        cost_usd: float,
+        started_at: datetime,
     ) -> Run:
-        now = _utcnow()
+        return self._terminate_run(
+            run_id,
+            status=RunStatus.FAILED.value,
+            lease_owner=lease_owner,
+            error=error,
+            steps=steps,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
+        )
+
+    def _budget_exceeded_run(
+        self,
+        run_id: uuid.UUID,
+        reason: str,
+        *,
+        lease_owner: str | None,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+    ) -> Run:
+        return self._terminate_run(
+            run_id,
+            status=RunStatus.BUDGET_EXCEEDED.value,
+            lease_owner=lease_owner,
+            error=reason,
+            steps=steps,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
+        )
+
+    def _cancel_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        lease_owner: str | None,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+    ) -> Run:
+        return self._terminate_run(
+            run_id,
+            status=RunStatus.CANCELLED.value,
+            lease_owner=lease_owner,
+            error="Run cancelled",
+            steps=steps,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
+        )
+
+    def _dead_letter_step_and_run(
+        self,
+        run_id: uuid.UUID,
+        step: Step,
+        exc: Exception | str,
+        *,
+        lease_owner: str | None,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+    ) -> Run:
+        error_text = str(exc)
+        error_type = type(exc).__name__ if isinstance(exc, Exception) else "RetryExhausted"
+        now = self._clock()
+        self._assert_lease_held(run_id, lease_owner)
+        step.status = StepStatus.DEAD_LETTER.value
+        step.last_error = error_text
+        step.next_retry_at = None
+        step.output = {
+            "error": error_text,
+            "error_type": error_type,
+            "attempts": step.attempt,
+        }
+        step.finished_at = now
+        reason = (
+            f"Step {step.seq} ({step.type}) exhausted {step.attempt} attempts: {error_text}"
+        )
+        return self._terminate_run(
+            run_id,
+            status=RunStatus.DEAD_LETTER.value,
+            lease_owner=lease_owner,
+            error=reason,
+            dead_letter_reason=reason,
+            steps=steps,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
+        )
+
+    def _schedule_retry(
+        self,
+        run_id: uuid.UUID,
+        step: Step,
+        exc: Exception,
+        *,
+        policy: RetryPolicy,
+        lease_owner: str | None,
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+    ) -> Run:
+        now = self._clock()
+        delay = policy.compute_delay(step.attempt, rng=self._rng)
+        next_at = now + timedelta(seconds=delay)
+        self._assert_lease_held(run_id, lease_owner)
+        step.status = StepStatus.PENDING.value
+        step.last_error = str(exc)
+        step.next_retry_at = next_at
+        step.finished_at = None
+
         stmt = update(Run).where(Run.id == run_id, Run.status == RunStatus.RUNNING.value)
         if lease_owner is not None:
             stmt = stmt.where(Run.lease_owner == lease_owner)
         result = self.db.execute(
             stmt.values(
-                status=RunStatus.FAILED.value,
-                error=error,
-                budget_used=_budget_used(steps, tokens),
-                finished_at=now,
+                status=RunStatus.PENDING.value,
+                next_attempt_at=next_at,
+                error=str(exc),
+                budget_used=_budget_used(
+                    steps,
+                    tokens,
+                    cost_usd,
+                    self._elapsed_seconds(started_at),
+                ),
                 lease_owner=None,
                 lease_expires_at=None,
                 updated_at=now,
@@ -213,18 +498,47 @@ class AgentRunner:
         if result.rowcount != 1:
             self.db.rollback()
             raise LeaseLostError(
-                f"Lease lost for run {run_id} while failing run"
+                f"Lease lost for run {run_id} while scheduling retry"
             )
         self.db.commit()
         return self._reload_run(run_id)
 
-    def _commit_with_lease_check(
+    def _pause_for_approval(
         self,
         run_id: uuid.UUID,
+        *,
         lease_owner: str | None,
-    ) -> None:
-        self._assert_lease_held(run_id, lease_owner)
+        steps: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
+    ) -> Run:
+        now = self._clock()
+        stmt = update(Run).where(Run.id == run_id, Run.status == RunStatus.RUNNING.value)
+        if lease_owner is not None:
+            stmt = stmt.where(Run.lease_owner == lease_owner)
+        result = self.db.execute(
+            stmt.values(
+                status=RunStatus.WAITING_APPROVAL.value,
+                budget_used=_budget_used(
+                    steps,
+                    tokens,
+                    cost_usd,
+                    self._elapsed_seconds(started_at),
+                ),
+                lease_owner=None,
+                lease_expires_at=None,
+                next_attempt_at=None,
+                updated_at=now,
+            )
+        )
+        if result.rowcount != 1:
+            self.db.rollback()
+            raise LeaseLostError(
+                f"Lease lost for run {run_id} while pausing for approval"
+            )
         self.db.commit()
+        return self._reload_run(run_id)
 
     def _claim_tool_effect(
         self,
@@ -292,7 +606,8 @@ class AgentRunner:
                 )
             run.status = RunStatus.RUNNING.value
             if run.started_at is None:
-                run.started_at = _utcnow()
+                run.started_at = self._clock()
+            run.next_attempt_at = None
             self.db.commit()
         else:
             if run.status != RunStatus.RUNNING.value or run.lease_owner != lease_owner:
@@ -300,6 +615,7 @@ class AgentRunner:
                     f"Run {run_id} is not leased by worker '{lease_owner}'"
                 )
 
+        started_at = _as_utc(run.started_at) or self._clock()
         agent = self.db.get(AgentDefinition, run.agent_definition_id)
         if agent is None:
             raise RunStateError(
@@ -309,7 +625,8 @@ class AgentRunner:
         existing_steps = self._load_existing_steps(run_id)
         seq = 0
         total_tokens = 0
-        max_steps = int(agent.budget.get("max_steps", 20))
+        total_cost_usd = 0.0
+        agent_budget = dict(agent.budget or {})
         model = agent.model or self.llm_client.default_model
         allowed_tools = list(agent.allowed_tools)
         allowed_tools_set = set(allowed_tools)
@@ -323,6 +640,8 @@ class AgentRunner:
                 lease_owner=lease_owner,
                 steps=seq,
                 tokens=total_tokens,
+                cost_usd=total_cost_usd,
+                started_at=started_at,
             )
 
         messages: list[dict[str, Any]] = [
@@ -340,16 +659,29 @@ class AgentRunner:
                     serialized_tool_calls = list(output.get("tool_calls") or [])
                     usage = output.get("usage") or {}
                     turn_tokens = int(usage.get("total_tokens", 0))
+                    turn_cost = float(usage.get("cost_usd", 0.0))
                     seq += 1
                     total_tokens += turn_tokens
+                    total_cost_usd = round(total_cost_usd + turn_cost, 10)
 
                     if not serialized_tool_calls:
+                        if self._assert_lease_and_read_cancel(run_id, lease_owner):
+                            return self._cancel_run(
+                                run_id,
+                                lease_owner=lease_owner,
+                                steps=seq,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
                         return self._complete_run(
                             run_id,
                             lease_owner=lease_owner,
                             output={"content": content},
                             steps=seq,
                             tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
                         )
                     messages.append(
                         {
@@ -357,6 +689,21 @@ class AgentRunner:
                             "content": content,
                             "tool_calls": serialized_tool_calls,
                         }
+                    )
+                elif existing_llm.status == StepStatus.DEAD_LETTER.value:
+                    output = existing_llm.output or {}
+                    reason = output.get("error", "LLM step dead-lettered")
+                    seq += 1
+                    return self._terminate_run(
+                        run_id,
+                        status=RunStatus.DEAD_LETTER.value,
+                        lease_owner=lease_owner,
+                        error=reason,
+                        dead_letter_reason=reason,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
                     )
                 elif existing_llm.status == StepStatus.FAILED.value:
                     output = existing_llm.output or {}
@@ -368,33 +715,78 @@ class AgentRunner:
                         lease_owner=lease_owner,
                         steps=seq,
                         tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
                     )
                 else:
-                    # Previous worker crashed mid-LLM-call; safe to retry.
-                    self._assert_lease_held(run_id, lease_owner)
+                    # Either scheduled retry ('pending') or crashed mid-call ('running').
+                    if self._assert_lease_and_read_cancel(run_id, lease_owner):
+                        return self._cancel_run(
+                            run_id,
+                            lease_owner=lease_owner,
+                            steps=seq,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+                    budget_reason = self._check_budget_exceeded(
+                        agent_budget,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                        before_new_step=True,
+                    )
+                    if budget_reason is not None:
+                        return self._budget_exceeded_run(
+                            run_id,
+                            budget_reason,
+                            lease_owner=lease_owner,
+                            steps=seq,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+                    if existing_llm.attempt >= self.llm_retry_policy.max_attempts:
+                        return self._dead_letter_step_and_run(
+                            run_id,
+                            existing_llm,
+                            existing_llm.last_error or "Previous LLM attempts crashed",
+                            lease_owner=lease_owner,
+                            steps=seq + 1,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+
                     existing_llm.attempt += 1
                     existing_llm.status = StepStatus.RUNNING.value
+                    existing_llm.next_retry_at = None
                     existing_llm.input = {
                         "model": model,
                         "messages": copy.deepcopy(messages),
                         "tools": openai_tools,
                     }
-                    existing_llm.started_at = _utcnow()
+                    existing_llm.started_at = self._clock()
                     existing_llm.finished_at = None
                     self.db.commit()
+
                     content, serialized_tool_calls, done = self._execute_llm_step(
                         run_id=run_id,
                         llm_step=existing_llm,
+                        agent_budget=agent_budget,
                         messages=messages,
                         model=model,
                         openai_tools=openai_tools,
                         lease_owner=lease_owner,
                         seq=seq,
                         total_tokens=total_tokens,
+                        total_cost_usd=total_cost_usd,
+                        started_at=started_at,
                     )
                     if isinstance(done, Run):
                         return done
-                    seq, total_tokens = done
+                    seq, total_tokens, total_cost_usd = done
                     if not serialized_tool_calls:
                         return self._complete_run(
                             run_id,
@@ -402,6 +794,8 @@ class AgentRunner:
                             output={"content": content},
                             steps=seq,
                             tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
                         )
                     messages.append(
                         {
@@ -411,16 +805,34 @@ class AgentRunner:
                         }
                     )
             else:
-                if seq >= max_steps:
-                    return self._fail_run(
+                if self._assert_lease_and_read_cancel(run_id, lease_owner):
+                    return self._cancel_run(
                         run_id,
-                        f"Exceeded max_steps ({max_steps})",
                         lease_owner=lease_owner,
                         steps=seq,
                         tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                    )
+                budget_reason = self._check_budget_exceeded(
+                    agent_budget,
+                    steps=seq,
+                    tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
+                    before_new_step=True,
+                )
+                if budget_reason is not None:
+                    return self._budget_exceeded_run(
+                        run_id,
+                        budget_reason,
+                        lease_owner=lease_owner,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
                     )
 
-                self._assert_lease_held(run_id, lease_owner)
                 llm_step = Step(
                     run_id=run_id,
                     seq=seq,
@@ -433,7 +845,7 @@ class AgentRunner:
                     status=StepStatus.RUNNING.value,
                     attempt=1,
                     idempotency_key=f"{run_id}:{seq}:llm",
-                    started_at=_utcnow(),
+                    started_at=self._clock(),
                 )
                 self.db.add(llm_step)
                 self.db.commit()
@@ -442,16 +854,19 @@ class AgentRunner:
                 content, serialized_tool_calls, done = self._execute_llm_step(
                     run_id=run_id,
                     llm_step=llm_step,
+                    agent_budget=agent_budget,
                     messages=messages,
                     model=model,
                     openai_tools=openai_tools,
                     lease_owner=lease_owner,
                     seq=seq,
                     total_tokens=total_tokens,
+                    total_cost_usd=total_cost_usd,
+                    started_at=started_at,
                 )
                 if isinstance(done, Run):
                     return done
-                seq, total_tokens = done
+                seq, total_tokens, total_cost_usd = done
                 if not serialized_tool_calls:
                     return self._complete_run(
                         run_id,
@@ -459,6 +874,8 @@ class AgentRunner:
                         output={"content": content},
                         steps=seq,
                         tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
                     )
                 messages.append(
                     {
@@ -488,14 +905,18 @@ class AgentRunner:
                             }
                         )
                         continue
-                    if existing_tool.status == StepStatus.FAILED.value:
+                    if existing_tool.status in {
+                        StepStatus.FAILED.value,
+                        StepStatus.REJECTED.value,
+                    }:
                         output = existing_tool.output or {}
-                        tool_content = json.dumps(
-                            {
-                                "error": output.get("error"),
-                                "error_type": output.get("error_type"),
-                            }
-                        )
+                        payload: dict[str, Any] = {
+                            "error": output.get("error"),
+                            "error_type": output.get("error_type"),
+                        }
+                        if existing_tool.status == StepStatus.REJECTED.value:
+                            payload["rejected"] = True
+                        tool_content = json.dumps(payload)
                         seq += 1
                         messages.append(
                             {
@@ -505,24 +926,111 @@ class AgentRunner:
                             }
                         )
                         continue
+                    if existing_tool.status == StepStatus.DEAD_LETTER.value:
+                        output = existing_tool.output or {}
+                        reason = output.get("error", f"Tool step {seq} dead-lettered")
+                        seq += 1
+                        return self._terminate_run(
+                            run_id,
+                            status=RunStatus.DEAD_LETTER.value,
+                            lease_owner=lease_owner,
+                            error=reason,
+                            dead_letter_reason=reason,
+                            steps=seq,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+                    if existing_tool.status == StepStatus.WAITING_APPROVAL.value:
+                        return self._pause_for_approval(
+                            run_id,
+                            lease_owner=lease_owner,
+                            steps=seq,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+
+                if self._assert_lease_and_read_cancel(run_id, lease_owner):
+                    return self._cancel_run(
+                        run_id,
+                        lease_owner=lease_owner,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                    )
 
                 parsed_args, parse_error = _parse_tool_arguments(raw_arguments)
+                spec = None
                 side_effecting: bool | None = None
                 try:
-                    side_effecting = self.registry.get(tool_name).side_effecting
+                    spec = self.registry.get(tool_name)
+                    side_effecting = spec.side_effecting
                 except ToolNotFoundError:
                     side_effecting = None
 
                 if existing_tool is None:
-                    if seq >= max_steps:
-                        return self._fail_run(
+                    budget_reason = self._check_budget_exceeded(
+                        agent_budget,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                        before_new_step=True,
+                    )
+                    if budget_reason is not None:
+                        return self._budget_exceeded_run(
                             run_id,
-                            f"Exceeded max_steps ({max_steps})",
+                            budget_reason,
                             lease_owner=lease_owner,
                             steps=seq,
                             tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
                         )
-                    self._assert_lease_held(run_id, lease_owner)
+
+                    # Pause before execution if tool requires human approval (after validation).
+                    if (
+                        spec is not None
+                        and spec.requires_approval
+                        and tool_name in allowed_tools_set
+                        and parse_error is None
+                        and parsed_args is not None
+                    ):
+                        try:
+                            self.registry.validate_arguments(spec, parsed_args)
+                        except ToolValidationError:
+                            pass
+                        else:
+                            approval_step = Step(
+                                run_id=run_id,
+                                seq=seq,
+                                type=StepType.TOOL.value,
+                                input={
+                                    "tool_call_id": tool_call_id,
+                                    "name": tool_name,
+                                    "raw_arguments": raw_arguments,
+                                    "arguments": parsed_args,
+                                },
+                                status=StepStatus.WAITING_APPROVAL.value,
+                                approval_status=ApprovalStatus.PENDING.value,
+                                attempt=1,
+                                idempotency_key=idempotency_key,
+                                started_at=self._clock(),
+                            )
+                            self.db.add(approval_step)
+                            self.db.commit()
+                            existing_steps[seq] = approval_step
+                            return self._pause_for_approval(
+                                run_id,
+                                lease_owner=lease_owner,
+                                steps=seq,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
+
                     tool_step = Step(
                         run_id=run_id,
                         seq=seq,
@@ -536,17 +1044,17 @@ class AgentRunner:
                         status=StepStatus.RUNNING.value,
                         attempt=1,
                         idempotency_key=idempotency_key,
-                        started_at=_utcnow(),
+                        started_at=self._clock(),
                     )
                     self.db.add(tool_step)
                     self.db.commit()
                     existing_steps[seq] = tool_step
-                    resuming_in_flight = False
+                    resuming_step = False
                 else:
                     tool_step = existing_tool
-                    resuming_in_flight = True
+                    resuming_step = True
 
-                # First check if a side-effecting tool already recorded an effect ledger entry.
+                # Check idempotency ledger before touching any side-effecting tool.
                 if side_effecting:
                     recorded = self.db.get(ToolEffect, tool_step.idempotency_key)
                     if recorded is not None:
@@ -557,7 +1065,9 @@ class AgentRunner:
                             tool_name=tool_name,
                             lease_owner=lease_owner,
                             seq=seq,
-                            total_tokens=total_tokens,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
                         )
                         if isinstance(outcome, Run):
                             return outcome
@@ -571,11 +1081,32 @@ class AgentRunner:
                         )
                         continue
 
-                if resuming_in_flight:
+                if resuming_step:
+                    is_fresh_approval = (
+                        tool_step.status == StepStatus.PENDING.value
+                        and tool_step.approval_status == ApprovalStatus.APPROVED.value
+                    )
+                    if not is_fresh_approval:
+                        if (
+                            not side_effecting
+                            and tool_step.attempt >= self.tool_retry_policy.max_attempts
+                        ):
+                            return self._dead_letter_step_and_run(
+                                run_id,
+                                tool_step,
+                                tool_step.last_error or "Previous tool attempts crashed",
+                                lease_owner=lease_owner,
+                                steps=seq + 1,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
+                        tool_step.attempt += 1
+
                     self._assert_lease_held(run_id, lease_owner)
-                    tool_step.attempt += 1
                     tool_step.status = StepStatus.RUNNING.value
-                    tool_step.started_at = _utcnow()
+                    tool_step.next_retry_at = None
+                    tool_step.started_at = self._clock()
                     tool_step.finished_at = None
                     self.db.commit()
 
@@ -587,10 +1118,10 @@ class AgentRunner:
                         )
                     if parse_error is not None or parsed_args is None:
                         raise ToolValidationError(parse_error or "Invalid tool arguments")
-                    spec = self.registry.get(tool_name)
-                    self.registry.validate_arguments(spec, parsed_args)
+                    active_spec = self.registry.get(tool_name)
+                    self.registry.validate_arguments(active_spec, parsed_args)
 
-                    if spec.side_effecting:
+                    if active_spec.side_effecting:
                         won, existing_effect = self._claim_tool_effect(
                             idempotency_key=tool_step.idempotency_key,
                             run_id=run_id,
@@ -610,7 +1141,9 @@ class AgentRunner:
                                 tool_name=tool_name,
                                 lease_owner=lease_owner,
                                 seq=seq,
-                                total_tokens=total_tokens,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
                             )
                             if isinstance(outcome, Run):
                                 return outcome
@@ -627,8 +1160,8 @@ class AgentRunner:
 
                     result = self.registry.execute(tool_name, parsed_args)
                 except ToolTimeoutError as exc:
-                    self._assert_lease_held(run_id, lease_owner)
                     if side_effecting:
+                        self._assert_lease_held(run_id, lease_owner)
                         # Keep tool_effects in 'claimed' state so it is never retried blindly.
                         tool_step.status = StepStatus.FAILED.value
                         tool_step.output = {
@@ -636,7 +1169,8 @@ class AgentRunner:
                             "error_type": AmbiguousSideEffectError.__name__,
                             "side_effecting": True,
                         }
-                        tool_step.finished_at = _utcnow()
+                        tool_step.last_error = str(exc)
+                        tool_step.finished_at = self._clock()
                         seq += 1
                         return self._fail_run(
                             run_id,
@@ -644,20 +1178,67 @@ class AgentRunner:
                             lease_owner=lease_owner,
                             steps=seq,
                             tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
                         )
+                    if is_transient_tool_error(exc, side_effecting=False):
+                        if tool_step.attempt < self.tool_retry_policy.max_attempts:
+                            return self._schedule_retry(
+                                run_id,
+                                tool_step,
+                                exc,
+                                policy=self.tool_retry_policy,
+                                lease_owner=lease_owner,
+                                steps=seq,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
+                        return self._dead_letter_step_and_run(
+                            run_id,
+                            tool_step,
+                            exc,
+                            lease_owner=lease_owner,
+                            steps=seq + 1,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
+                    self._assert_lease_held(run_id, lease_owner)
                     tool_step.status = StepStatus.FAILED.value
+                    tool_step.last_error = str(exc)
                     tool_step.output = {
                         "error": str(exc),
                         "error_type": type(exc).__name__,
                         "side_effecting": side_effecting,
                     }
                     tool_content = json.dumps(
-                        {
-                            "error": str(exc),
-                            "error_type": type(exc).__name__,
-                        }
+                        {"error": str(exc), "error_type": type(exc).__name__}
                     )
                 except ToolError as exc:
+                    if is_transient_tool_error(exc, side_effecting=bool(side_effecting)):
+                        if tool_step.attempt < self.tool_retry_policy.max_attempts:
+                            return self._schedule_retry(
+                                run_id,
+                                tool_step,
+                                exc,
+                                policy=self.tool_retry_policy,
+                                lease_owner=lease_owner,
+                                steps=seq,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
+                        return self._dead_letter_step_and_run(
+                            run_id,
+                            tool_step,
+                            exc,
+                            lease_owner=lease_owner,
+                            steps=seq + 1,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        )
                     self._assert_lease_held(run_id, lease_owner)
                     error_payload = {
                         "error": str(exc),
@@ -667,6 +1248,7 @@ class AgentRunner:
                         tool_effect.status = ToolEffectStatus.FAILED.value
                         tool_effect.result = error_payload
                     tool_step.status = StepStatus.FAILED.value
+                    tool_step.last_error = str(exc)
                     tool_step.output = {
                         **error_payload,
                         "side_effecting": side_effecting,
@@ -684,13 +1266,15 @@ class AgentRunner:
                     }
                     tool_content = json.dumps(result, default=str)
 
-                tool_step.finished_at = _utcnow()
+                tool_step.finished_at = self._clock()
                 seq += 1
                 self._update_budget_used(
                     run_id,
                     lease_owner=lease_owner,
                     steps=seq,
                     tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
                 )
                 self.db.commit()
 
@@ -707,13 +1291,16 @@ class AgentRunner:
         *,
         run_id: uuid.UUID,
         llm_step: Step,
+        agent_budget: dict[str, Any],
         messages: list[dict[str, Any]],
         model: str,
         openai_tools: list[dict[str, Any]],
         lease_owner: str | None,
         seq: int,
         total_tokens: int,
-    ) -> tuple[str | None, list[dict[str, Any]], tuple[int, int] | Run]:
+        total_cost_usd: float,
+        started_at: datetime,
+    ) -> tuple[str | None, list[dict[str, Any]], tuple[int, int, float] | Run]:
         try:
             response = self.llm_client.chat_completion(
                 messages,
@@ -721,13 +1308,46 @@ class AgentRunner:
                 tools=openai_tools or None,
             )
         except Exception as exc:
+            if is_transient_llm_error(exc):
+                if llm_step.attempt < self.llm_retry_policy.max_attempts:
+                    return (
+                        None,
+                        [],
+                        self._schedule_retry(
+                            run_id,
+                            llm_step,
+                            exc,
+                            policy=self.llm_retry_policy,
+                            lease_owner=lease_owner,
+                            steps=seq,
+                            tokens=total_tokens,
+                            cost_usd=total_cost_usd,
+                            started_at=started_at,
+                        ),
+                    )
+                return (
+                    None,
+                    [],
+                    self._dead_letter_step_and_run(
+                        run_id,
+                        llm_step,
+                        exc,
+                        lease_owner=lease_owner,
+                        steps=seq + 1,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                    ),
+                )
+
             self._assert_lease_held(run_id, lease_owner)
             llm_step.status = StepStatus.FAILED.value
+            llm_step.last_error = str(exc)
             llm_step.output = {
                 "error": str(exc),
                 "error_type": type(exc).__name__,
             }
-            llm_step.finished_at = _utcnow()
+            llm_step.finished_at = self._clock()
             seq += 1
             return (
                 None,
@@ -738,14 +1358,17 @@ class AgentRunner:
                     lease_owner=lease_owner,
                     steps=seq,
                     tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
                 ),
             )
 
         if not response.choices:
             self._assert_lease_held(run_id, lease_owner)
             llm_step.status = StepStatus.FAILED.value
+            llm_step.last_error = "LLM returned no choices"
             llm_step.output = {"error": "LLM returned no choices"}
-            llm_step.finished_at = _utcnow()
+            llm_step.finished_at = self._clock()
             seq += 1
             return (
                 None,
@@ -756,6 +1379,8 @@ class AgentRunner:
                     lease_owner=lease_owner,
                     steps=seq,
                     tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
                 ),
             )
 
@@ -771,26 +1396,71 @@ class AgentRunner:
             if usage is not None and usage.total_tokens is not None
             else 0
         )
+        turn_cost_usd = self._compute_turn_cost_usd(usage, turn_tokens)
 
-        self._assert_lease_held(run_id, lease_owner)
+        cancel_requested = self._assert_lease_and_read_cancel(run_id, lease_owner)
         llm_step.status = StepStatus.COMPLETED.value
         llm_step.output = {
             "content": content,
             "tool_calls": serialized_tool_calls,
             "finish_reason": choice.finish_reason,
-            "usage": {"total_tokens": turn_tokens},
+            "usage": {
+                "total_tokens": turn_tokens,
+                "cost_usd": round(turn_cost_usd, 10),
+            },
         }
-        llm_step.finished_at = _utcnow()
+        llm_step.finished_at = self._clock()
         seq += 1
         total_tokens += turn_tokens
+        total_cost_usd = round(total_cost_usd + turn_cost_usd, 10)
         self._update_budget_used(
             run_id,
             lease_owner=lease_owner,
             steps=seq,
             tokens=total_tokens,
+            cost_usd=total_cost_usd,
+            started_at=started_at,
         )
         self.db.commit()
-        return content, serialized_tool_calls, (seq, total_tokens)
+
+        if cancel_requested:
+            return (
+                None,
+                [],
+                self._cancel_run(
+                    run_id,
+                    lease_owner=lease_owner,
+                    steps=seq,
+                    tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
+                ),
+            )
+
+        budget_reason = self._check_budget_exceeded(
+            agent_budget,
+            steps=seq,
+            tokens=total_tokens,
+            cost_usd=total_cost_usd,
+            started_at=started_at,
+            before_new_step=False,
+        )
+        if budget_reason is not None:
+            return (
+                None,
+                [],
+                self._budget_exceeded_run(
+                    run_id,
+                    budget_reason,
+                    lease_owner=lease_owner,
+                    steps=seq,
+                    tokens=total_tokens,
+                    cost_usd=total_cost_usd,
+                    started_at=started_at,
+                ),
+            )
+
+        return content, serialized_tool_calls, (seq, total_tokens, total_cost_usd)
 
     def _handle_existing_effect(
         self,
@@ -801,7 +1471,9 @@ class AgentRunner:
         tool_name: str,
         lease_owner: str | None,
         seq: int,
-        total_tokens: int,
+        tokens: int,
+        cost_usd: float,
+        started_at: datetime,
     ) -> tuple[str, int] | Run:
         self._assert_lease_held(run_id, lease_owner)
         if recorded.status == ToolEffectStatus.COMPLETED.value:
@@ -812,13 +1484,15 @@ class AgentRunner:
                 "side_effecting": True,
                 "replayed_from_effect_log": True,
             }
-            tool_step.finished_at = _utcnow()
+            tool_step.finished_at = self._clock()
             seq += 1
             self._update_budget_used(
                 run_id,
                 lease_owner=lease_owner,
                 steps=seq,
-                tokens=total_tokens,
+                tokens=tokens,
+                cost_usd=cost_usd,
+                started_at=started_at,
             )
             self.db.commit()
             return json.dumps(result, default=str), seq
@@ -834,13 +1508,15 @@ class AgentRunner:
                 "side_effecting": True,
                 "replayed_from_effect_log": True,
             }
-            tool_step.finished_at = _utcnow()
+            tool_step.finished_at = self._clock()
             seq += 1
             self._update_budget_used(
                 run_id,
                 lease_owner=lease_owner,
                 steps=seq,
-                tokens=total_tokens,
+                tokens=tokens,
+                cost_usd=cost_usd,
+                started_at=started_at,
             )
             self.db.commit()
             return json.dumps(error_payload), seq
@@ -851,17 +1527,20 @@ class AgentRunner:
             f"('{recorded.idempotency_key}'); refusing to re-execute"
         )
         tool_step.status = StepStatus.FAILED.value
+        tool_step.last_error = msg
         tool_step.output = {
             "error": msg,
             "error_type": AmbiguousSideEffectError.__name__,
             "side_effecting": True,
         }
-        tool_step.finished_at = _utcnow()
+        tool_step.finished_at = self._clock()
         seq += 1
         return self._fail_run(
             run_id,
             msg,
             lease_owner=lease_owner,
             steps=seq,
-            tokens=total_tokens,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
         )

@@ -46,7 +46,14 @@ def claim_next_run(
         select(Run)
         .where(
             or_(
-                Run.status == RunStatus.PENDING.value,
+                and_(
+                    Run.status == RunStatus.PENDING.value,
+                    Run.cancel_requested.is_(False),
+                    or_(
+                        Run.next_attempt_at.is_(None),
+                        Run.next_attempt_at <= current_time,
+                    ),
+                ),
                 and_(
                     Run.status == RunStatus.RUNNING.value,
                     Run.lease_expires_at.is_not(None),
@@ -67,6 +74,7 @@ def claim_next_run(
     run.lease_owner = worker_id
     run.heartbeat_at = current_time
     run.lease_expires_at = expires_at
+    run.next_attempt_at = None
     if run.started_at is None:
         run.started_at = current_time
     session.commit()
@@ -99,11 +107,24 @@ def claim_run_by_id(
         raise RunStateError(
             f"Run {run_id} is in status '{status_value}' and cannot be executed"
         )
+    if run.cancel_requested:
+        session.rollback()
+        raise RunStateError(f"Run {run_id} has cancellation requested")
+    if run.next_attempt_at is not None:
+        retry_at = run.next_attempt_at
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        if retry_at > current_time:
+            session.rollback()
+            raise RunStateError(
+                f"Run {run_id} is backing off until {retry_at.isoformat()}"
+            )
 
     run.status = RunStatus.RUNNING.value
     run.lease_owner = worker_id
     run.heartbeat_at = current_time
     run.lease_expires_at = expires_at
+    run.next_attempt_at = None
     if run.started_at is None:
         run.started_at = current_time
     session.commit()
