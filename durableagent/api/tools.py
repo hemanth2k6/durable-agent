@@ -22,6 +22,7 @@ def list_tools(
             parameters=spec.parameters,
             timeout_seconds=spec.timeout_seconds,
             side_effecting=spec.side_effecting,
+            requires_approval=spec.requires_approval,
         )
         for spec in registry.list_tools()
     ]

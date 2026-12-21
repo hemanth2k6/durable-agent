@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from durableagent.models import RunStatus, StepStatus, StepType
+from durableagent.models import ApprovalStatus, RunStatus, StepStatus, StepType
 
 
 class BudgetConfig(BaseModel):
@@ -17,6 +17,7 @@ class BudgetConfig(BaseModel):
     max_steps: int = Field(default=20, ge=1)
     max_tokens: int = Field(default=100000, ge=1)
     max_cost_usd: float = Field(default=1.0, ge=0.0)
+    max_wall_clock_seconds: float = Field(default=300.0, gt=0.0)
 
 
 class BudgetUsage(BaseModel):
@@ -25,6 +26,7 @@ class BudgetUsage(BaseModel):
     steps: int = Field(default=0, ge=0)
     tokens: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
+    elapsed_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class AgentDefinitionCreate(BaseModel):
@@ -97,6 +99,12 @@ class StepRead(BaseModel):
     status: StepStatus
     attempt: int
     idempotency_key: str
+    approval_status: ApprovalStatus | None = None
+    approved_by: str | None = None
+    approval_note: str | None = None
+    approved_at: datetime | None = None
+    next_retry_at: datetime | None = None
+    last_error: str | None = None
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
@@ -121,6 +129,9 @@ class RunSummaryRead(BaseModel):
     output: dict[str, Any] | None
     budget_used: BudgetUsage
     error: str | None
+    dead_letter_reason: str | None = None
+    cancel_requested: bool = False
+    next_attempt_at: datetime | None = None
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None
@@ -136,6 +147,13 @@ class RunRead(RunSummaryRead):
     steps: list[StepRead] = Field(default_factory=list)
 
 
+class ApprovalDecision(BaseModel):
+    """Optional metadata supplied when approving or rejecting a paused tool step."""
+
+    actor: str | None = Field(default=None, max_length=255)
+    note: str | None = Field(default=None, max_length=1000)
+
+
 class ToolRead(BaseModel):
     """Serialized registered tool metadata."""
 
@@ -144,3 +162,4 @@ class ToolRead(BaseModel):
     parameters: dict[str, Any]
     timeout_seconds: float
     side_effecting: bool
+    requires_approval: bool = False
