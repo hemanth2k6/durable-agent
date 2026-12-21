@@ -2,7 +2,7 @@
 
 A durable agent runtime built with Python, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic, and Docker Compose. LLM calls go through an OpenAI-compatible LLM Gateway configured via environment variables.
 
-## Status: Phase 1
+## Status: Phase 2
 
 Implemented in Phase 1:
 
@@ -24,7 +24,26 @@ Implemented in Phase 1:
   - `GET /runs` — list runs (optional `agent_definition_id` and `status` filters)
   - `GET /runs/{run_id}` — fetch run details including ordered `steps`
 
-Note: `POST /runs` only creates the `pending` run record in Phase 1. The durable execution loop (LLM calls, tool execution, retries, checkpoints, and budget accounting) belongs to Phase 2.
+Implemented in Phase 2:
+
+- **Tool registry** (`durableagent/tools/registry.py`)
+  - Decorator-based registration (`@registry.register(...)`)
+  - JSON Schema (Draft 2020-12) validation for both registration and call arguments
+  - Per-tool execution timeouts
+  - `side_effecting` flag distinguishing read-only vs. side-effecting tools
+- **Sample tools** (`durableagent/tools/builtin.py`)
+  - `web_fetch` (read-only) — HTTP(S) fetch restricted by `WEB_FETCH_ALLOWLIST` with redirects disabled and body truncation
+  - `calculator` (read-only) — AST-based arithmetic evaluator (no `eval`)
+  - `send_email` (side-effecting) — mock email sender recording messages in an in-memory outbox
+- **Agent execution loop** (`durableagent/runner.py`)
+  - Calls the LLM Gateway with OpenAI-compatible tool definitions filtered to `allowed_tools`
+  - Parses tool calls, validates permissions and JSON-schema arguments, executes tools, appends tool results, and repeats until a final answer or `max_steps`
+  - Writes every `llm` and `tool` step to the `steps` table **before** (`status=running`) and **after** (`completed` or `failed`) execution
+- **New endpoints**
+  - `GET /tools` — list registered tools, schemas, timeouts, and `side_effecting` flags
+  - `POST /runs/{run_id}/execute` — execute a `pending` run synchronously (returns `409` if not `pending`)
+
+Note: Crash recovery/replay, automatic retries, idempotent deduplication, and background workers are deferred to Phase 3.
 
 ## Configuration
 
@@ -43,6 +62,7 @@ Key environment variables:
 | `LLM_API_KEY` | API key for the LLM gateway | `replace-with-your-gateway-key` |
 | `LLM_MODEL` | Default model name | `gpt-4o-mini` |
 | `LLM_TIMEOUT_SECONDS` | Request timeout in seconds | `60` |
+| `WEB_FETCH_ALLOWLIST` | Comma-separated hostnames allowed for `web_fetch` (prefix `.` or `*.` for subdomains) | empty (deny all) |
 | `API_PORT` | Host port mapped to API container port `8080` | `8080` |
 
 ## Running with Docker Compose
@@ -90,6 +110,12 @@ curl -X POST http://localhost:8080/runs \
     "input": {"prompt": "Summarize durable execution."}
   }'
 
+# Execute a pending run (replace RUN_ID)
+curl -X POST http://localhost:8080/runs/RUN_ID/execute
+
 # Fetch run details (replace RUN_ID)
 curl http://localhost:8080/runs/RUN_ID
+
+# List registered tools
+curl http://localhost:8080/tools
 ```
