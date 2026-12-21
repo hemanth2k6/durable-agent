@@ -9,25 +9,21 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from durableagent.db import get_db
+from durableagent.llm import LLMGatewayClient, get_llm_client
 from durableagent.models import AgentDefinition, Run, RunStatus, default_budget_used
+from durableagent.runner import AgentRunner, RunNotFoundError, RunStateError
 from durableagent.schemas import RunCreate, RunRead, RunSummaryRead
+from durableagent.tools import ToolRegistry, get_tool_registry
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
-@router.post(
-    "",
-    response_model=RunRead,
-    status_code=status.HTTP_201_CREATED,
-)
+@router.post("", response_model=RunRead, status_code=status.HTTP_201_CREATED)
 def start_run(
     payload: RunCreate,
     db: Session = Depends(get_db),
 ) -> Run:
-    """Create a pending run for an existing agent definition.
-
-    Phase 1 persists the run record only; the execution loop is deferred to Phase 2.
-    """
+    """Create a pending run for an existing agent definition."""
     agent = db.get(AgentDefinition, payload.agent_definition_id)
     if agent is None:
         raise HTTPException(
@@ -85,3 +81,26 @@ def get_run(
             detail=f"Run {run_id} not found",
         )
     return run
+
+
+@router.post("/{run_id}/execute", response_model=RunRead)
+def execute_run(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    llm_client: LLMGatewayClient = Depends(get_llm_client),
+    registry: ToolRegistry = Depends(get_tool_registry),
+) -> Run:
+    """Execute a pending run using the configured LLM Gateway and tool registry."""
+    runner = AgentRunner(db=db, llm_client=llm_client, registry=registry)
+    try:
+        return runner.execute_run(run_id)
+    except RunNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except RunStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc

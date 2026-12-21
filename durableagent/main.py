@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from durableagent import __version__
 from durableagent.api.agents import router as agents_router
 from durableagent.api.runs import router as runs_router
+from durableagent.api.tools import router as tools_router
 from durableagent.db import get_db
 
 
@@ -38,6 +39,7 @@ def create_app() -> FastAPI:
 
     application.include_router(agents_router)
     application.include_router(runs_router)
+    application.include_router(tools_router)
     return application
 
 

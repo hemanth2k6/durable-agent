@@ -131,3 +131,13 @@ class RunRead(RunSummaryRead):
     """Full Run details including ordered execution steps."""
 
     steps: list[StepRead] = Field(default_factory=list)
+
+
+class ToolRead(BaseModel):
+    """Serialized registered tool metadata."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    timeout_seconds: float
+    side_effecting: bool
