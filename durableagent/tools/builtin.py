@@ -129,6 +129,7 @@ def register_builtin_tools(
     http_client: httpx.Client | None = None,
     email_outbox: list[dict[str, Any]] | None = None,
     web_fetch_timeout_seconds: float = 10.0,
+    send_email_requires_approval: bool = True,
 ) -> list[dict[str, Any]]:
     """Register the 3 sample tools on the given registry and return the mock outbox."""
     allowlist = _normalize_allowlist(web_fetch_allowlist)
@@ -233,6 +234,7 @@ def register_builtin_tools(
         },
         timeout_seconds=5.0,
         side_effecting=True,
+        requires_approval=send_email_requires_approval,
     )
     def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
         message_id = f"mock-{uuid.uuid4().hex}"
@@ -261,6 +263,7 @@ def build_default_registry(
     web_fetch_allowlist: Collection[str] = (),
     http_client: httpx.Client | None = None,
     email_outbox: list[dict[str, Any]] | None = None,
+    send_email_requires_approval: bool = True,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with the 3 sample built-in tools."""
     registry = ToolRegistry()
@@ -269,6 +272,7 @@ def build_default_registry(
         web_fetch_allowlist=web_fetch_allowlist,
         http_client=http_client,
         email_outbox=email_outbox,
+        send_email_requires_approval=send_email_requires_approval,
     )
     return registry
 

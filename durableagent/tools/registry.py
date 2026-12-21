@@ -48,6 +48,7 @@ class ToolSpec:
     func: Callable[..., Any]
     timeout_seconds: float = 10.0
     side_effecting: bool = False
+    requires_approval: bool = False
 
     def to_openai_tool(self) -> dict[str, Any]:
         """Serialize this tool into OpenAI function-calling schema format."""
@@ -75,6 +76,7 @@ class ToolRegistry:
         parameters: dict[str, Any],
         timeout_seconds: float = 10.0,
         side_effecting: bool = False,
+        requires_approval: bool = False,
     ) -> Callable[[F], F]:
         """Decorator registering a callable as a validated tool."""
         normalized_name = name.strip()
@@ -104,6 +106,7 @@ class ToolRegistry:
                 func=func,
                 timeout_seconds=timeout_seconds,
                 side_effecting=side_effecting,
+                requires_approval=requires_approval,
             )
             return func
 
