@@ -2,7 +2,7 @@
 
 A durable agent runtime built with Python, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic, and Docker Compose. LLM calls go through an OpenAI-compatible LLM Gateway configured via environment variables.
 
-## Status: Phase 3
+## Status: Phase 4
 
 Implemented in Phase 1:
 
@@ -58,6 +58,24 @@ Implemented in Phase 3:
 - **Chaos tests** (`tests/test_chaos.py`)
   - Real multi-process `SIGKILL` tests against PostgreSQL 16 verifying mid-run crash recovery, effect-log recovery before step completion, fail-closed handling on mid-side-effect kills, and concurrent `SKIP LOCKED` races
 
+Implemented in Phase 4:
+
+- **Per-run budget & wall-clock limits** (`budget_exceeded`, migration `0003_budget_retry_approval`)
+  - Enforces `max_steps`, `max_tokens`, `max_cost_usd` (configurable per-1k token pricing or gateway-reported `usage.cost`/`cost_usd`), and `max_wall_clock_seconds`
+  - Tracks `elapsed_seconds` in `budget_used` alongside `steps`, `tokens`, and `cost_usd`
+  - Transitions cleanly to terminal status `budget_exceeded` and releases leases
+- **Retry policies with exponential backoff & jitter + dead-letter** (`durableagent/retry.py`)
+  - Bounded `RetryPolicy` with symmetric jitter for transient LLM failures (`408`/`409`/`429`/`5xx`, connection/timeout errors) and transient read-only tool failures (`ToolTimeoutError`, transport/timeout errors)
+  - Side-effecting tools are never automatically retried after claiming an idempotency key
+  - Schedules non-blocking retries using `runs.next_attempt_at` and `steps.next_retry_at` (`claim_next_run` skips runs until backoff expires); moves runs/steps to `dead_letter` once `max_attempts` is exhausted
+- **Human-in-the-loop approvals** (`requires_approval`, `waiting_approval`)
+  - Tools marked `requires_approval=True` (enabled by default on `send_email`) pause the run in `waiting_approval` and release the worker lease after validating permissions and arguments
+  - `POST /runs/{run_id}/approve` records approver metadata and re-enqueues the run to execute the approved step
+  - `POST /runs/{run_id}/reject` records rejection metadata, marks the step `rejected`, and re-enqueues the run so the LLM receives the structured rejection
+- **Cancellation** (`POST /runs/{run_id}/cancel`)
+  - Immediately cancels `pending`, `waiting_approval` (marking the waiting step `skipped`), or lease-expired `running` runs
+  - Sets `cancel_requested=true` on actively leased `running` runs for cooperative cancellation at the next runner checkpoint
+
 Note: `POST /runs` enqueues a `pending` run for worker processes to pick up; `POST /runs/{run_id}/execute` remains available for synchronous local execution.
 
 ## Configuration
@@ -77,6 +95,13 @@ Key environment variables:
 | `LLM_API_KEY` | API key for the LLM gateway | `replace-with-your-gateway-key` |
 | `LLM_MODEL` | Default model name | `gpt-4o-mini` |
 | `LLM_TIMEOUT_SECONDS` | Request timeout in seconds | `60` |
+| `LLM_INPUT_COST_PER_1K_USD` | Prompt token cost per 1k tokens for budget tracking | `0.0` |
+| `LLM_OUTPUT_COST_PER_1K_USD` | Completion token cost per 1k tokens for budget tracking | `0.0` |
+| `LLM_RETRY_MAX_ATTEMPTS` | Max attempts for transient LLM failures before `dead_letter` | `3` |
+| `TOOL_RETRY_MAX_ATTEMPTS` | Max attempts for transient read-only tool failures before `dead_letter` | `3` |
+| `RETRY_BASE_DELAY_SECONDS` | Initial exponential backoff delay | `0.5` |
+| `RETRY_MAX_DELAY_SECONDS` | Maximum backoff delay cap | `30` |
+| `RETRY_JITTER_RATIO` | Symmetric jitter ratio in `[0, 1]` | `0.2` |
 | `WEB_FETCH_ALLOWLIST` | Comma-separated hostnames allowed for `web_fetch` (prefix `.` or `*.` for subdomains) | empty (deny all) |
 | `WORKER_ID` | Optional explicit worker ID (auto-generated if empty) | auto |
 | `WORKER_POLL_INTERVAL_SECONDS` | Poll interval when idle | `0.5` |
