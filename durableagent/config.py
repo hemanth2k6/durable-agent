@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = 60.0
     web_fetch_allowlist: str = ""
+    worker_id: str = ""
+    worker_poll_interval_seconds: float = 0.5
+    worker_lease_seconds: float = 30.0
+    worker_heartbeat_interval_seconds: float = 5.0
     app_env: str = "development"
     log_level: str = "INFO"
 
