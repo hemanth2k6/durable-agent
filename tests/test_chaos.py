@@ -201,7 +201,7 @@ def read_check(label: str):
 if mode == "kill_after_effect_commit" and worker_id == "worker-1":
     original_update_budget = AgentRunner._update_budget_used
 
-    def patched_update_budget(self, run_id, *, lease_owner, steps, tokens):
+    def patched_update_budget(self, run_id, *, lease_owner, steps, tokens, cost_usd=0.0, started_at=None):
         # Simulate SIGKILL right after tool_effects commits 'completed' but before
         # the Step row is updated from 'running' to 'completed'.
         for obj in list(self.db.dirty) + list(self.db.identity_map.values()):
@@ -228,6 +228,8 @@ if mode == "kill_after_effect_commit" and worker_id == "worker-1":
             lease_owner=lease_owner,
             steps=steps,
             tokens=tokens,
+            cost_usd=cost_usd,
+            started_at=started_at,
         )
 
     AgentRunner._update_budget_used = patched_update_budget
@@ -387,7 +389,10 @@ def test_sigkill_mid_run_replays_completed_steps_without_duplicate_email(
             assert final_run.status == RunStatus.COMPLETED.value
             assert final_run.lease_owner is None
             assert final_run.lease_expires_at is None
-            assert final_run.budget_used == {"steps": 4, "tokens": 20, "cost_usd": 0.0}
+            assert final_run.budget_used["steps"] == 4
+            assert final_run.budget_used["tokens"] == 20
+            assert final_run.budget_used["cost_usd"] == 0.0
+            assert final_run.budget_used["elapsed_seconds"] >= 0.0
 
             steps = {
                 s.seq: s

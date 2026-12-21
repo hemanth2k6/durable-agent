@@ -47,13 +47,19 @@ def test_model_defaults_and_step_ordering(db_session: Session) -> None:
         "max_steps": 20,
         "max_tokens": 100000,
         "max_cost_usd": 1.0,
+        "max_wall_clock_seconds": 300.0,
     }
     assert agent.created_at is not None
 
     run = _create_run(db_session, agent)
     assert run.status == RunStatus.PENDING.value
     assert run.output is None
-    assert run.budget_used == {"steps": 0, "tokens": 0, "cost_usd": 0.0}
+    assert run.budget_used == {
+        "steps": 0,
+        "tokens": 0,
+        "cost_usd": 0.0,
+        "elapsed_seconds": 0.0,
+    }
 
     now = datetime.now(timezone.utc)
     step_late = Step(

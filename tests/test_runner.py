@@ -133,7 +133,10 @@ def test_direct_final_answer_completes_in_one_step(db_session: Session) -> None:
 
     assert completed.status == RunStatus.COMPLETED.value
     assert completed.output == {"content": "Done!"}
-    assert completed.budget_used == {"steps": 1, "tokens": 12, "cost_usd": 0.0}
+    assert completed.budget_used["steps"] == 1
+    assert completed.budget_used["tokens"] == 12
+    assert completed.budget_used["cost_usd"] == 0.0
+    assert completed.budget_used["elapsed_seconds"] >= 0.0
     assert completed.started_at is not None
     assert completed.finished_at is not None
     assert len(completed.steps) == 1
@@ -146,7 +149,10 @@ def test_multi_turn_tool_loop_and_write_ahead_step_persistence(
     db_session: Session,
 ) -> None:
     outbox: list[dict[str, Any]] = []
-    registry = build_default_registry(email_outbox=outbox)
+    registry = build_default_registry(
+        email_outbox=outbox,
+        send_email_requires_approval=False,
+    )
     run = _create_agent_and_run(
         db_session,
         allowed_tools=["calculator", "send_email"],
@@ -205,7 +211,10 @@ def test_multi_turn_tool_loop_and_write_ahead_step_persistence(
 
     assert completed.status == RunStatus.COMPLETED.value
     assert completed.output == {"content": "Computed 60 and emailed Bob."}
-    assert completed.budget_used == {"steps": 4, "tokens": 35, "cost_usd": 0.0}
+    assert completed.budget_used["steps"] == 4
+    assert completed.budget_used["tokens"] == 35
+    assert completed.budget_used["cost_usd"] == 0.0
+    assert completed.budget_used["elapsed_seconds"] >= 0.0
     assert [(s.seq, s.type, s.status) for s in completed.steps] == [
         (0, "llm", "completed"),
         (1, "tool", "completed"),
@@ -251,7 +260,7 @@ def test_max_steps_stops_run_and_records_failure(db_session: Session) -> None:
 
     failed = AgentRunner(db_session, fake_llm, registry).execute_run(run.id)  # type: ignore[arg-type]
 
-    assert failed.status == RunStatus.FAILED.value
+    assert failed.status == RunStatus.BUDGET_EXCEEDED.value
     assert failed.error == "Exceeded max_steps (3)"
     assert failed.budget_used["steps"] == 3
     assert len(failed.steps) == 3
@@ -266,21 +275,23 @@ def test_disallowed_tool_invalid_args_and_timeout_recover_via_llm(
     db_session: Session,
 ) -> None:
     outbox: list[dict[str, Any]] = []
-    registry = build_default_registry(email_outbox=outbox)
+    registry = build_default_registry(
+        email_outbox=outbox,
+        send_email_requires_approval=False,
+    )
 
     @registry.register(
-        "slow_tool",
-        description="Always times out.",
+        "failing_tool",
+        description="Raises a non-transient error.",
         parameters={"type": "object", "properties": {}},
-        timeout_seconds=0.05,
+        timeout_seconds=1.0,
     )
-    def slow_tool() -> str:
-        time.sleep(0.5)
-        return "late"
+    def failing_tool() -> str:
+        raise RuntimeError("bad query")
 
     run = _create_agent_and_run(
         db_session,
-        allowed_tools=["calculator", "slow_tool"],
+        allowed_tools=["calculator", "failing_tool"],
         max_steps=10,
     )
 
@@ -295,7 +306,7 @@ def test_disallowed_tool_invalid_args_and_timeout_recover_via_llm(
                     ),
                     _tool_call("bad_json", "calculator", "{not valid json"),
                     _tool_call("bad_schema", "calculator", {"wrong": 1}),
-                    _tool_call("timed_out", "slow_tool", {}),
+                    _tool_call("perm_fail", "failing_tool", {}),
                 ]
             ),
             _make_completion(content="Recovered after tool errors."),
@@ -313,7 +324,7 @@ def test_disallowed_tool_invalid_args_and_timeout_recover_via_llm(
         ("failed", "ToolNotAllowedError"),
         ("failed", "ToolValidationError"),
         ("failed", "ToolValidationError"),
-        ("failed", "ToolTimeoutError"),
+        ("failed", "ToolExecutionError"),
     ]
     assert tool_steps[0].output["side_effecting"] is True
 

@@ -305,7 +305,10 @@ def test_resume_replays_completed_steps_without_reexecuting_side_effects(
 ) -> None:
     now = datetime.now(timezone.utc)
     outbox: list[dict[str, Any]] = []
-    registry = build_default_registry(email_outbox=outbox)
+    registry = build_default_registry(
+        email_outbox=outbox,
+        send_email_requires_approval=False,
+    )
 
     run = _seed_run(
         db_session,
@@ -392,7 +395,10 @@ def test_resume_replays_completed_steps_without_reexecuting_side_effects(
 
     assert completed.status == RunStatus.COMPLETED.value
     assert completed.output == {"content": "Replayed and finished 42."}
-    assert completed.budget_used == {"steps": 4, "tokens": 20, "cost_usd": 0.0}
+    assert completed.budget_used["steps"] == 4
+    assert completed.budget_used["tokens"] == 20
+    assert completed.budget_used["cost_usd"] == 0.0
+    assert completed.budget_used["elapsed_seconds"] >= 0.0
     assert completed.lease_owner is None
     assert completed.lease_expires_at is None
     assert len(fake_llm.calls) == 1
@@ -409,7 +415,10 @@ def test_resume_replays_completed_steps_without_reexecuting_side_effects(
 def test_side_effect_recovery_from_completed_effect_log(db_session: Session) -> None:
     now = datetime.now(timezone.utc)
     outbox: list[dict[str, Any]] = []
-    registry = build_default_registry(email_outbox=outbox)
+    registry = build_default_registry(
+        email_outbox=outbox,
+        send_email_requires_approval=False,
+    )
 
     run = _seed_run(
         db_session,
@@ -486,7 +495,10 @@ def test_side_effect_recovery_from_completed_effect_log(db_session: Session) -> 
 def test_unresolved_claimed_side_effect_fails_closed(db_session: Session) -> None:
     now = datetime.now(timezone.utc)
     outbox: list[dict[str, Any]] = []
-    registry = build_default_registry(email_outbox=outbox)
+    registry = build_default_registry(
+        email_outbox=outbox,
+        send_email_requires_approval=False,
+    )
 
     run = _seed_run(
         db_session,
@@ -635,5 +647,8 @@ def test_resume_after_completed_final_llm_step_skips_llm(db_session: Session) ->
 
     assert completed.status == RunStatus.COMPLETED.value
     assert completed.output == {"content": "Already generated."}
-    assert completed.budget_used == {"steps": 1, "tokens": 7, "cost_usd": 0.0}
+    assert completed.budget_used["steps"] == 1
+    assert completed.budget_used["tokens"] == 7
+    assert completed.budget_used["cost_usd"] == 0.0
+    assert completed.budget_used["elapsed_seconds"] >= 0.0
     assert unused_llm.calls == []

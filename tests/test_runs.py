@@ -52,7 +52,12 @@ def test_start_run_and_fetch_details_with_ordered_steps(
     assert run["status"] == "pending"
     assert run["input"] == {"task": "Compute 2 + 2"}
     assert run["output"] is None
-    assert run["budget_used"] == {"steps": 0, "tokens": 0, "cost_usd": 0.0}
+    assert run["budget_used"] == {
+        "steps": 0,
+        "tokens": 0,
+        "cost_usd": 0.0,
+        "elapsed_seconds": 0.0,
+    }
     assert run["steps"] == []
 
     # Insert steps out of sequence order to verify GET /runs/{id} returns them sorted.

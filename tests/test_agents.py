@@ -17,6 +17,7 @@ def test_create_and_fetch_agent_definition(client: TestClient) -> None:
             "max_steps": 10,
             "max_tokens": 25000,
             "max_cost_usd": 0.5,
+            "max_wall_clock_seconds": 120.0,
         },
         "model": "gpt-4o",
     }
@@ -55,6 +56,7 @@ def test_create_agent_definition_uses_defaults(client: TestClient) -> None:
         "max_steps": 20,
         "max_tokens": 100000,
         "max_cost_usd": 1.0,
+        "max_wall_clock_seconds": 300.0,
     }
     assert body["model"] is None
 
