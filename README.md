@@ -2,7 +2,7 @@
 
 A durable agent runtime built with Python, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic, and Docker Compose. LLM calls go through an OpenAI-compatible LLM Gateway configured via environment variables.
 
-## Status: Phase 2
+## Status: Phase 3
 
 Implemented in Phase 1:
 
@@ -43,7 +43,22 @@ Implemented in Phase 2:
   - `GET /tools` — list registered tools, schemas, timeouts, and `side_effecting` flags
   - `POST /runs/{run_id}/execute` — execute a `pending` run synchronously (returns `409` if not `pending`)
 
-Note: Crash recovery/replay, automatic retries, idempotent deduplication, and background workers are deferred to Phase 3.
+Implemented in Phase 3:
+
+- **Worker processes & row-level leases** (`durableagent/worker.py`, migration `0002_leases_and_effects`)
+  - Separate `worker` service in Docker Compose (`python -m durableagent.worker`, scalable with `--scale worker=N`)
+  - Claims `pending` runs and expired `running` leases with PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`
+  - `LeaseHeartbeat` background daemon thread renews `heartbeat_at` and `lease_expires_at` on a separate DB session and detects lease loss
+  - Fencing checks on step commits, tool claims, and run finalization prevent zombie workers from overwriting a reclaimed run
+  - `POST /runs/{run_id}/execute` now acquires a row-level lease via `SELECT ... FOR UPDATE` so it cannot race background workers
+- **Step replay & idempotent side effects** (`durableagent/runner.py`, `tool_effects` table)
+  - Resuming workers replay completed `llm` and `tool` steps from the DB without re-executing them
+  - Crashed in-flight `llm` and read-only `tool` steps increment `attempt` and retry safely
+  - Side-effecting tools atomically claim `idempotency_key` in `tool_effects` (`ON CONFLICT DO NOTHING`) before executing: completed effects are recovered without re-execution, and unresolved `claimed` effects fail closed (`AmbiguousSideEffectError`) instead of duplicating side effects
+- **Chaos tests** (`tests/test_chaos.py`)
+  - Real multi-process `SIGKILL` tests against PostgreSQL 16 verifying mid-run crash recovery, effect-log recovery before step completion, fail-closed handling on mid-side-effect kills, and concurrent `SKIP LOCKED` races
+
+Note: `POST /runs` enqueues a `pending` run for worker processes to pick up; `POST /runs/{run_id}/execute` remains available for synchronous local execution.
 
 ## Configuration
 
@@ -63,6 +78,10 @@ Key environment variables:
 | `LLM_MODEL` | Default model name | `gpt-4o-mini` |
 | `LLM_TIMEOUT_SECONDS` | Request timeout in seconds | `60` |
 | `WEB_FETCH_ALLOWLIST` | Comma-separated hostnames allowed for `web_fetch` (prefix `.` or `*.` for subdomains) | empty (deny all) |
+| `WORKER_ID` | Optional explicit worker ID (auto-generated if empty) | auto |
+| `WORKER_POLL_INTERVAL_SECONDS` | Poll interval when idle | `0.5` |
+| `WORKER_LEASE_SECONDS` | Lease duration before another worker can reclaim a run | `30` |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` | Heartbeat renewal interval (must be `< WORKER_LEASE_SECONDS`) | `5` |
 | `API_PORT` | Host port mapped to API container port `8080` | `8080` |
 
 ## Running with Docker Compose
