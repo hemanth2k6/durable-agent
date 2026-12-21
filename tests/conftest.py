@@ -28,9 +28,15 @@ def test_engine(tmp_path_factory: pytest.TempPathFactory) -> Generator[Engine, N
     if database_url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
+            # Disable pysqlite implicit transactions so outer rollback + savepoints work.
+            dbapi_connection.isolation_level = None
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
+
+        @event.listens_for(engine, "begin")
+        def _emit_sqlite_begin(conn) -> None:
+            conn.exec_driver_sql("BEGIN")
 
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
