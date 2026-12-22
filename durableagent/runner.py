@@ -101,16 +101,23 @@ def _format_initial_user_message(run_input: dict[str, Any]) -> str:
 def _serialize_tool_calls(tool_calls: list[Any]) -> list[dict[str, Any]]:
     serialized: list[dict[str, Any]] = []
     for tc in tool_calls:
-        serialized.append(
-            {
-                "id": tc.id,
-                "type": getattr(tc, "type", "function"),
-                "function": {
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                },
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": tc.id,
+            "type": getattr(tc, "type", "function"),
+            "function": {
+                "name": tc.function.name,
+                "arguments": tc.function.arguments,
+            },
+        }
+        # Preserve vendor extensions (e.g. Gemini extra_content.google.thought_signature)
+        extra_content = getattr(tc, "extra_content", None)
+        if extra_content is None:
+            model_extra = getattr(tc, "model_extra", None)
+            if isinstance(model_extra, dict):
+                extra_content = model_extra.get("extra_content")
+        if extra_content is not None:
+            entry["extra_content"] = extra_content
+        serialized.append(entry)
     return serialized
 
 

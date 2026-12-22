@@ -415,3 +415,34 @@ def test_tools_and_execute_api_endpoints(db_session: Session) -> None:
         assert missing_resp.status_code == 404
 
     app.dependency_overrides.clear()
+
+
+def test_preserves_vendor_extra_content_on_tool_calls(db_session: Session) -> None:
+    """Ensure provider fields like Gemini thought_signature survive serialization and next turn."""
+    tool_call_with_sig = {
+        **_tool_call("c_sig", "calculator", {"expression": "17 * 29"}),
+        "extra_content": {"google": {"thought_signature": "sig-abc123"}},
+    }
+    fake_llm = ScriptedFakeLLM(
+        [
+            _make_completion(tool_calls=[tool_call_with_sig]),
+            _make_completion(content="17 * 29 = 493."),
+        ]
+    )
+    run = _create_agent_and_run(
+        db_session,
+        allowed_tools=["calculator"],
+        prompt="What is 17 * 29?",
+    )
+    completed = AgentRunner(db_session, fake_llm, build_default_registry()).execute_run(run.id)
+
+    assert completed.status == RunStatus.COMPLETED.value
+    assert completed.output == {"content": "17 * 29 = 493."}
+    assert completed.steps[0].output["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig-abc123"}
+    }
+    second_turn_messages = fake_llm.calls[1]["messages"]
+    assistant_msg = next(m for m in second_turn_messages if m["role"] == "assistant")
+    assert assistant_msg["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig-abc123"}
+    }
