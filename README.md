@@ -2,7 +2,7 @@
 
 A durable agent runtime built with Python, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic, and Docker Compose. LLM calls go through an OpenAI-compatible LLM Gateway configured via environment variables.
 
-## Status: Phase 4
+## Status: Phase 5
 
 Implemented in Phase 1:
 
@@ -76,6 +76,22 @@ Implemented in Phase 4:
   - Immediately cancels `pending`, `waiting_approval` (marking the waiting step `skipped`), or lease-expired `running` runs
   - Sets `cancel_requested=true` on actively leased `running` runs for cooperative cancellation at the next runner checkpoint
 
+Implemented in Phase 5:
+
+- **SSE run event streaming** (`GET /runs/{run_id}/events`)
+  - Streams `run.status`, `step.updated` (with `latency_ms`, `cost_usd`, `span_id`, `input`, `output`), and `run.done` events over `text/event-stream`
+  - Works across separate `api` and `worker` processes by polling PostgreSQL with a short-lived session per tick
+- **OpenTelemetry tracing** (`durableagent/tracing.py`, migration `0004_observability_and_replay`)
+  - One trace per run (`durableagent.run` persisted in `runs.trace_id`) and one child span per step (`durableagent.step.llm`, `durableagent.step.tool` persisted in `steps.span_id`)
+  - Resumed workers continue under the same `trace_id`; replay traces link back to the source run's trace
+- **Deterministic replay endpoint** (`POST /runs/{run_id}/replay`)
+  - Re-runs any terminal run from recorded LLM outputs without calling the live LLM Gateway and without re-executing side-effecting tools (optional `execute_readonly_tools: true` to test read-only tool changes)
+  - Persists the new replay run with `replayed_from_run_id` and returns `matched_status`, `matched_output`, and `step_diffs`
+- **Prometheus metrics** (`GET /metrics`, `durableagent/metrics.py`)
+  - Exposes `durableagent_runs_by_status`, `durableagent_step_duration_seconds`, `durableagent_retries_total`, and `durableagent_lease_takeovers_total` computed authoritatively from the database
+- **Minimal run timeline UI** (`GET /`, `GET /ui`, `durableagent/ui.py`)
+  - Self-contained HTML/JS timeline showing step inputs/outputs, cost, latency, trace/span IDs, SSE live updates, Replay, Approve/Reject, and Cancel actions
+
 Note: `POST /runs` enqueues a `pending` run for worker processes to pick up; `POST /runs/{run_id}/execute` remains available for synchronous local execution.
 
 ## Configuration
@@ -103,6 +119,8 @@ Key environment variables:
 | `RETRY_MAX_DELAY_SECONDS` | Maximum backoff delay cap | `30` |
 | `RETRY_JITTER_RATIO` | Symmetric jitter ratio in `[0, 1]` | `0.2` |
 | `WEB_FETCH_ALLOWLIST` | Comma-separated hostnames allowed for `web_fetch` (prefix `.` or `*.` for subdomains) | empty (deny all) |
+| `OTEL_SERVICE_NAME` | OpenTelemetry service name | `durableagent` |
+| `OTEL_EXPORTER` | OpenTelemetry exporter (`none` or `console`) | `none` |
 | `WORKER_ID` | Optional explicit worker ID (auto-generated if empty) | auto |
 | `WORKER_POLL_INTERVAL_SECONDS` | Poll interval when idle | `0.5` |
 | `WORKER_LEASE_SECONDS` | Lease duration before another worker can reclaim a run | `30` |
