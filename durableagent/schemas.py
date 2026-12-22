@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 from durableagent.models import ApprovalStatus, RunStatus, StepStatus, StepType
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 class BudgetConfig(BaseModel):
@@ -99,6 +105,7 @@ class StepRead(BaseModel):
     status: StepStatus
     attempt: int
     idempotency_key: str
+    span_id: str | None = None
     approval_status: ApprovalStatus | None = None
     approved_by: str | None = None
     approval_note: str | None = None
@@ -108,6 +115,24 @@ class StepRead(BaseModel):
     started_at: datetime | None
     finished_at: datetime | None
     created_at: datetime
+
+    @computed_field
+    @property
+    def latency_ms(self) -> float | None:
+        if self.started_at is None or self.finished_at is None:
+            return None
+        elapsed = (_as_utc(self.finished_at) - _as_utc(self.started_at)).total_seconds()
+        return round(max(0.0, elapsed * 1000.0), 3)
+
+    @computed_field
+    @property
+    def cost_usd(self) -> float | None:
+        if not isinstance(self.output, dict):
+            return None
+        usage = self.output.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("cost_usd"), (int, float)):
+            return round(float(usage["cost_usd"]), 10)
+        return None
 
 
 class RunCreate(BaseModel):
@@ -132,6 +157,9 @@ class RunSummaryRead(BaseModel):
     dead_letter_reason: str | None = None
     cancel_requested: bool = False
     next_attempt_at: datetime | None = None
+    trace_id: str | None = None
+    lease_takeovers: int = 0
+    replayed_from_run_id: uuid.UUID | None = None
     lease_owner: str | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None
@@ -145,6 +173,31 @@ class RunRead(RunSummaryRead):
     """Full Run details including ordered execution steps."""
 
     steps: list[StepRead] = Field(default_factory=list)
+
+
+class ReplayRequest(BaseModel):
+    """Options controlling deterministic debug replay."""
+
+    execute_readonly_tools: bool = False
+
+
+class StepDiffRead(BaseModel):
+    """Single difference between a source step and its replayed counterpart."""
+
+    seq: int
+    field: str
+    source_value: Any
+    replay_value: Any
+
+
+class ReplayRead(BaseModel):
+    """Response returned by POST /runs/{run_id}/replay."""
+
+    source_run_id: uuid.UUID
+    replay_run: RunRead
+    matched_status: bool
+    matched_output: bool
+    step_diffs: list[StepDiffRead] = Field(default_factory=list)
 
 
 class ApprovalDecision(BaseModel):

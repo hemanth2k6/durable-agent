@@ -1,16 +1,19 @@
-"""Endpoints for starting and inspecting agent runs."""
+"""Endpoints for starting, inspecting, streaming, approving, cancelling, and replaying runs."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from durableagent.config import get_settings
-from durableagent.db import get_db
+from durableagent.db import get_db, get_session_factory
 from durableagent.llm import LLMGatewayClient, get_llm_client
 from durableagent.models import (
     TERMINAL_RUN_STATUSES,
@@ -22,15 +25,60 @@ from durableagent.models import (
     StepStatus,
     default_budget_used,
 )
+from durableagent.replay import replay_run
 from durableagent.runner import AgentRunner, LeaseLostError, RunNotFoundError, RunStateError
-from durableagent.schemas import ApprovalDecision, RunCreate, RunRead, RunSummaryRead
+from durableagent.schemas import (
+    ApprovalDecision,
+    ReplayRead,
+    ReplayRequest,
+    RunCreate,
+    RunRead,
+    RunSummaryRead,
+    StepDiffRead,
+    StepRead,
+)
 from durableagent.tools import ToolRegistry, get_tool_registry
 from durableagent.worker import claim_run_by_id
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
 
-@router.post("", response_model=RunRead, status_code=status.HTTP_201_CREATED)
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _reload_run(db: Session, run_id: uuid.UUID) -> Run:
+    stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == run_id)
+    return db.scalars(stmt).one()
+
+
+def _get_waiting_step(db: Session, run_id: uuid.UUID) -> Step | None:
+    stmt = (
+        select(Step)
+        .where(
+            Step.run_id == run_id,
+            Step.status == StepStatus.WAITING_APPROVAL.value,
+            Step.approval_status == ApprovalStatus.PENDING.value,
+        )
+        .order_by(Step.seq.asc())
+        .with_for_update()
+    )
+    return db.scalars(stmt).first()
+
+
+@router.post(
+    "",
+    response_model=RunRead,
+    status_code=status.HTTP_201_CREATED,
+)
 def start_run(
     payload: RunCreate,
     db: Session = Depends(get_db),
@@ -51,9 +99,7 @@ def start_run(
     )
     db.add(run)
     db.commit()
-
-    stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == run.id)
-    return db.scalars(stmt).one()
+    return _reload_run(db, run.id)
 
 
 @router.get("", response_model=list[RunSummaryRead])
@@ -126,37 +172,6 @@ def execute_run(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _as_utc(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def _reload_run(db: Session, run_id: uuid.UUID) -> Run:
-    stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == run_id)
-    return db.scalars(stmt).one()
-
-
-def _get_waiting_step(db: Session, run_id: uuid.UUID) -> Step | None:
-    stmt = (
-        select(Step)
-        .where(
-            Step.run_id == run_id,
-            Step.status == StepStatus.WAITING_APPROVAL.value,
-            Step.approval_status == ApprovalStatus.PENDING.value,
-        )
-        .order_by(Step.seq.asc())
-        .with_for_update()
-    )
-    return db.scalars(stmt).first()
 
 
 @router.post("/{run_id}/approve", response_model=RunRead)
@@ -307,3 +322,153 @@ def cancel_run(
 
     db.commit()
     return _reload_run(db, run_id)
+
+
+@router.post(
+    "/{run_id}/replay",
+    response_model=ReplayRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def replay_run_endpoint(
+    run_id: uuid.UUID,
+    payload: ReplayRequest | None = None,
+    db: Session = Depends(get_db),
+    registry: ToolRegistry = Depends(get_tool_registry),
+) -> ReplayRead:
+    """Deterministically replay a terminal run from its recorded LLM outputs."""
+    options = payload or ReplayRequest()
+    try:
+        outcome = replay_run(
+            db,
+            run_id,
+            registry=registry,
+            execute_readonly_tools=options.execute_readonly_tools,
+        )
+    except RunNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except RunStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return ReplayRead(
+        source_run_id=outcome.source_run.id,
+        replay_run=RunRead.model_validate(outcome.replay_run),
+        matched_status=outcome.matched_status,
+        matched_output=outcome.matched_output,
+        step_diffs=[
+            StepDiffRead(
+                seq=d.seq,
+                field=d.field,
+                source_value=d.source_value,
+                replay_value=d.replay_value,
+            )
+            for d in outcome.step_diffs
+        ],
+    )
+
+
+def _format_sse(event_id: int, event_name: str, payload: dict) -> str:
+    return f"id: {event_id}\nevent: {event_name}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+
+@router.get("/{run_id}/events")
+async def stream_run_events(
+    run_id: uuid.UUID,
+    poll_interval_seconds: float = Query(default=0.25, gt=0.0, le=5.0),
+    follow: bool = Query(default=True),
+    max_events: int | None = Query(default=None, ge=1),
+    session_factory: sessionmaker[Session] = Depends(get_session_factory),
+) -> StreamingResponse:
+    """Stream run status and step updates over Server-Sent Events (SSE)."""
+    with session_factory() as initial_session:
+        exists = initial_session.get(Run, run_id)
+        if exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run {run_id} not found",
+            )
+
+    async def event_stream():
+        event_id = 0
+        last_run_sig: tuple | None = None
+        last_step_sigs: dict[str, tuple] = {}
+
+        while True:
+            with session_factory() as poll_session:
+                poll_session.expire_all()
+                stmt = select(Run).options(selectinload(Run.steps)).where(Run.id == run_id)
+                run = poll_session.scalars(stmt).first()
+                if run is None:
+                    return
+                run_sig = (
+                    run.status,
+                    run.cancel_requested,
+                    run.error,
+                    run.lease_owner,
+                    run.trace_id,
+                    json.dumps(run.budget_used, sort_keys=True, default=str),
+                )
+                run_payload = {
+                    "run_id": str(run.id),
+                    "status": run.status,
+                    "budget_used": run.budget_used,
+                    "error": run.error,
+                    "dead_letter_reason": run.dead_letter_reason,
+                    "cancel_requested": run.cancel_requested,
+                    "lease_owner": run.lease_owner,
+                    "trace_id": run.trace_id,
+                    "output": run.output,
+                    "timestamp": _utcnow().isoformat(),
+                }
+                step_payloads = []
+                for step in run.steps:
+                    serialized = StepRead.model_validate(step).model_dump(mode="json")
+                    step_sig = (
+                        step.status,
+                        step.attempt,
+                        step.approval_status,
+                        step.finished_at.isoformat() if step.finished_at else None,
+                        step.span_id,
+                    )
+                    step_payloads.append((str(step.id), step_sig, serialized))
+                is_terminal = run.status in TERMINAL_RUN_STATUSES
+
+            if run_sig != last_run_sig:
+                event_id += 1
+                last_run_sig = run_sig
+                yield _format_sse(event_id, "run.status", run_payload)
+                if max_events is not None and event_id >= max_events:
+                    return
+
+            for step_id, step_sig, serialized in step_payloads:
+                if last_step_sigs.get(step_id) != step_sig:
+                    event_id += 1
+                    last_step_sigs[step_id] = step_sig
+                    yield _format_sse(event_id, "step.updated", serialized)
+                    if max_events is not None and event_id >= max_events:
+                        return
+
+            if is_terminal:
+                event_id += 1
+                yield _format_sse(event_id, "run.done", run_payload)
+                return
+
+            if not follow:
+                return
+
+            await asyncio.sleep(poll_interval_seconds)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
