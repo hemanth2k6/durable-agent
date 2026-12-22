@@ -94,6 +94,18 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command: ["python", "-m", "durableagent.worker"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from sqlalchemy import text; from durableagent.db import get_engine; c = get_engine().connect(); c.execute(text('SELECT 1')); c.close()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
 
 volumes:
