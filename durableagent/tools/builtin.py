@@ -6,7 +6,7 @@ import ast
 import operator
 import uuid
 from collections.abc import Callable, Collection
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
@@ -244,7 +244,7 @@ def register_builtin_tools(
                 "to": to,
                 "subject": subject,
                 "body": body,
-                "sent_at": datetime.now(timezone.utc).isoformat(),
+                "sent_at": datetime.now(UTC).isoformat(),
             }
         )
         return {

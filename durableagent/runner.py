@@ -7,7 +7,7 @@ import json
 import random
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from opentelemetry.trace import Link, Status, StatusCode, Tracer
@@ -18,12 +18,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from durableagent.config import get_settings
 from durableagent.llm import LLMGatewayClient
-from durableagent.tracing import (
-    format_span_id,
-    format_trace_id,
-    get_tracer,
-    make_parent_context,
-)
 from durableagent.models import (
     AgentDefinition,
     ApprovalStatus,
@@ -48,6 +42,12 @@ from durableagent.tools.registry import (
     ToolTimeoutError,
     ToolValidationError,
 )
+from durableagent.tracing import (
+    format_span_id,
+    format_trace_id,
+    get_tracer,
+    make_parent_context,
+)
 
 
 class RunNotFoundError(Exception):
@@ -67,14 +67,14 @@ class AmbiguousSideEffectError(ToolError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
+        return dt.replace(tzinfo=UTC)
     return dt
 
 

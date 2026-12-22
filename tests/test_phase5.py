@@ -6,7 +6,7 @@ import json
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -195,7 +195,7 @@ def test_opentelemetry_trace_per_run_and_resume_same_trace_id(
     resumed_run = _seed_run(db_session, allowed_tools=[])
     resumed_run.status = RunStatus.RUNNING.value
     resumed_run.lease_owner = "w-resume"
-    resumed_run.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=30)
+    resumed_run.lease_expires_at = datetime.now(UTC) + timedelta(seconds=30)
     resumed_run.trace_id = "0123456789abcdef0123456789abcdef"
     db_session.commit()
 
@@ -345,7 +345,7 @@ def test_sse_stream_snapshot_and_live_updates(test_engine) -> None:
 
 
 def test_prometheus_metrics_and_ui_endpoints(db_session: Session) -> None:
-    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     run_done = _seed_run(db_session, allowed_tools=[])
     run_done.status = RunStatus.COMPLETED.value
     run_done.lease_takeovers = 2

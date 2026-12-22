@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -120,7 +120,7 @@ def _seed_run(
         input={"prompt": "Do the task"},
         lease_owner=lease_owner,
         lease_expires_at=lease_expires_at,
-        started_at=datetime.now(timezone.utc) if status == RunStatus.RUNNING.value else None,
+        started_at=datetime.now(UTC) if status == RunStatus.RUNNING.value else None,
     )
     session.add(run)
     session.commit()
@@ -129,7 +129,7 @@ def _seed_run(
 
 
 def test_claim_query_uses_for_update_skip_locked_on_postgres() -> None:
-    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     stmt = (
         select(Run)
         .where(
@@ -151,7 +151,7 @@ def test_claim_query_uses_for_update_skip_locked_on_postgres() -> None:
 def test_claim_skip_active_lease_and_reclaim_expired_lease(
     db_session: Session,
 ) -> None:
-    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     run = _seed_run(db_session, allowed_tools=[])
 
     # Worker 1 claims the pending run.
@@ -265,7 +265,7 @@ def test_lease_heartbeat_renews_and_detects_loss(tmp_path) -> None:
 
 
 def test_zombie_worker_fenced_when_lease_lost(db_session: Session) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     run = _seed_run(
         db_session,
         allowed_tools=[],
@@ -303,7 +303,7 @@ def test_zombie_worker_fenced_when_lease_lost(db_session: Session) -> None:
 def test_resume_replays_completed_steps_without_reexecuting_side_effects(
     db_session: Session,
 ) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     outbox: list[dict[str, Any]] = []
     registry = build_default_registry(
         email_outbox=outbox,
@@ -413,7 +413,7 @@ def test_resume_replays_completed_steps_without_reexecuting_side_effects(
 
 
 def test_side_effect_recovery_from_completed_effect_log(db_session: Session) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     outbox: list[dict[str, Any]] = []
     registry = build_default_registry(
         email_outbox=outbox,
@@ -493,7 +493,7 @@ def test_side_effect_recovery_from_completed_effect_log(db_session: Session) -> 
 
 
 def test_unresolved_claimed_side_effect_fails_closed(db_session: Session) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     outbox: list[dict[str, Any]] = []
     registry = build_default_registry(
         email_outbox=outbox,
@@ -610,7 +610,7 @@ def test_side_effect_timeout_keeps_claimed_and_fails_run(db_session: Session) ->
 
 
 def test_resume_after_completed_final_llm_step_skips_llm(db_session: Session) -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     run = _seed_run(
         db_session,
         allowed_tools=[],

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -197,7 +197,7 @@ def test_token_cost_and_wall_clock_budget_exceeded(db_session: Session) -> None:
     assert res_cost.budget_used["cost_usd"] == pytest.approx(0.20)
 
     # 3. Wall-clock limit exceeded before starting step 0
-    base = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     ticks = iter([base, base + timedelta(seconds=11), base + timedelta(seconds=11)])
 
     def fake_clock() -> datetime:
@@ -227,7 +227,7 @@ def test_token_cost_and_wall_clock_budget_exceeded(db_session: Session) -> None:
 
 
 def test_transient_llm_retry_backoff_and_eventual_success(db_session: Session) -> None:
-    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     run = _seed_run(db_session, allowed_tools=[])
     policy = RetryPolicy(
         max_attempts=3,
@@ -274,7 +274,7 @@ def test_transient_llm_retry_backoff_and_eventual_success(db_session: Session) -
 
 
 def test_transient_llm_and_tool_retries_exhaust_to_dead_letter(db_session: Session) -> None:
-    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
     policy = RetryPolicy(
         max_attempts=2,
         base_delay_seconds=1.0,
@@ -564,7 +564,7 @@ def test_cancellation_pending_waiting_running_and_terminal(db_session: Session) 
         assert row is not None
         row.status = RunStatus.RUNNING.value
         row.lease_owner = "dead-worker"
-        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+        row.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
         db_session.commit()
 
         cancel_expired = client.post(f"/runs/{expired_id}/cancel")

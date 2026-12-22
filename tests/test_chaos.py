@@ -14,7 +14,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from durableagent.db import create_db_engine
 from durableagent.models import (
     AgentDefinition,
     Run,

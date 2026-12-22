@@ -8,7 +8,7 @@ import signal
 import socket
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def default_worker_id() -> str:
@@ -116,7 +116,7 @@ def claim_run_by_id(
     if run.next_attempt_at is not None:
         retry_at = run.next_attempt_at
         if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
+            retry_at = retry_at.replace(tzinfo=UTC)
         if retry_at > current_time:
             session.rollback()
             raise RunStateError(

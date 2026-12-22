@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -61,7 +61,7 @@ def test_model_defaults_and_step_ordering(db_session: Session) -> None:
         "elapsed_seconds": 0.0,
     }
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     step_late = Step(
         run_id=run.id,
         seq=1,

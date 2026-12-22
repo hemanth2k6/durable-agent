@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -62,8 +62,8 @@ def test_start_run_and_fetch_details_with_ordered_steps(
 
     # Insert steps out of sequence order to verify GET /runs/{id} returns them sorted.
     run_uuid = uuid.UUID(run["id"])
-    t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
-    t1 = datetime(2026, 12, 20, 12, 0, 2, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 20, 12, 0, 2, tzinfo=UTC)
     db_session.add_all(
         [
             Step(
