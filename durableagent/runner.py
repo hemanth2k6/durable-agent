@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from opentelemetry.trace import Link, Status, StatusCode, Tracer
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -17,6 +18,12 @@ from sqlalchemy.orm import Session, selectinload
 
 from durableagent.config import get_settings
 from durableagent.llm import LLMGatewayClient
+from durableagent.tracing import (
+    format_span_id,
+    format_trace_id,
+    get_tracer,
+    make_parent_context,
+)
 from durableagent.models import (
     AgentDefinition,
     ApprovalStatus,
@@ -132,11 +139,13 @@ class AgentRunner:
         output_cost_per_1k_usd: float | None = None,
         clock: Callable[[], datetime] | None = None,
         rng: Callable[[], float] | None = None,
+        tracer: Tracer | None = None,
     ) -> None:
         settings = get_settings()
         self.db = db
         self.llm_client = llm_client
         self.registry = registry
+        self._tracer = tracer or get_tracer()
         self.llm_retry_policy = llm_retry_policy or RetryPolicy(
             max_attempts=settings.llm_retry_max_attempts,
             base_delay_seconds=settings.retry_base_delay_seconds,
@@ -593,8 +602,73 @@ class AgentRunner:
         run_id: uuid.UUID,
         *,
         lease_owner: str | None = None,
+        span_links: list[Link] | None = None,
     ) -> Run:
         """Execute a pending run or resume a leased running run from persisted steps."""
+        run = self.db.get(Run, run_id)
+        if run is None:
+            raise RunNotFoundError(f"Run {run_id} not found")
+
+        resumed = run.trace_id is not None
+        parent_context = make_parent_context(run.trace_id)
+        attributes: dict[str, Any] = {
+            "durableagent.run_id": str(run_id),
+            "durableagent.agent_definition_id": str(run.agent_definition_id),
+            "durableagent.resumed": resumed,
+        }
+        if lease_owner is not None:
+            attributes["durableagent.worker_id"] = lease_owner
+        if run.replayed_from_run_id is not None:
+            attributes["replay.source_run_id"] = str(run.replayed_from_run_id)
+
+        with self._tracer.start_as_current_span(
+            "durableagent.run",
+            context=parent_context,
+            links=span_links or [],
+            attributes=attributes,
+        ) as run_span:
+            trace_id_hex = run.trace_id or format_trace_id(
+                run_span.get_span_context().trace_id
+            )
+            if run.trace_id is None:
+                run.trace_id = trace_id_hex
+                self.db.commit()
+
+            try:
+                result_run = self._execute_run_loop(
+                    run_id,
+                    lease_owner=lease_owner,
+                )
+            except Exception as exc:
+                run_span.set_status(Status(StatusCode.ERROR, str(exc)))
+                run_span.record_exception(exc)
+                raise
+
+            usage = result_run.budget_used or {}
+            run_span.set_attribute("durableagent.run.status", result_run.status)
+            run_span.set_attribute("durableagent.budget.steps", int(usage.get("steps", 0)))
+            run_span.set_attribute("durableagent.budget.tokens", int(usage.get("tokens", 0)))
+            run_span.set_attribute("durableagent.budget.cost_usd", float(usage.get("cost_usd", 0.0)))
+            run_span.set_attribute(
+                "durableagent.budget.elapsed_seconds",
+                float(usage.get("elapsed_seconds", 0.0)),
+            )
+            if result_run.status in {
+                RunStatus.FAILED.value,
+                RunStatus.DEAD_LETTER.value,
+                RunStatus.BUDGET_EXCEEDED.value,
+            }:
+                run_span.set_status(
+                    Status(StatusCode.ERROR, result_run.error or result_run.status)
+                )
+            return result_run
+
+    def _execute_run_loop(
+        self,
+        run_id: uuid.UUID,
+        *,
+        lease_owner: str | None = None,
+    ) -> Run:
         run = self.db.get(Run, run_id)
         if run is None:
             raise RunNotFoundError(f"Run {run_id} not found")
@@ -1110,163 +1184,200 @@ class AgentRunner:
                     tool_step.finished_at = None
                     self.db.commit()
 
-                tool_effect: ToolEffect | None = None
-                try:
-                    if tool_name not in allowed_tools_set:
-                        raise ToolNotAllowedError(
-                            f"Tool '{tool_name}' is not allowed for this agent"
+                with self._tracer.start_as_current_span(
+                    "durableagent.step.tool",
+                    attributes={
+                        "durableagent.run_id": str(run_id),
+                        "durableagent.step_id": str(tool_step.id),
+                        "durableagent.step.seq": seq,
+                        "durableagent.step.type": StepType.TOOL.value,
+                        "durableagent.step.attempt": tool_step.attempt,
+                        "durableagent.step.idempotency_key": tool_step.idempotency_key,
+                        "durableagent.tool.name": tool_name,
+                        "durableagent.tool.side_effecting": bool(side_effecting),
+                    },
+                ) as step_span:
+                    tool_step.span_id = format_span_id(step_span.get_span_context().span_id)
+                    tool_effect: ToolEffect | None = None
+                    try:
+                        if tool_name not in allowed_tools_set:
+                            raise ToolNotAllowedError(
+                                f"Tool '{tool_name}' is not allowed for this agent"
+                            )
+                        if parse_error is not None or parsed_args is None:
+                            raise ToolValidationError(parse_error or "Invalid tool arguments")
+                        active_spec = self.registry.get(tool_name)
+                        step_span.set_attribute(
+                            "durableagent.tool.requires_approval",
+                            bool(active_spec.requires_approval),
                         )
-                    if parse_error is not None or parsed_args is None:
-                        raise ToolValidationError(parse_error or "Invalid tool arguments")
-                    active_spec = self.registry.get(tool_name)
-                    self.registry.validate_arguments(active_spec, parsed_args)
+                        self.registry.validate_arguments(active_spec, parsed_args)
 
-                    if active_spec.side_effecting:
-                        won, existing_effect = self._claim_tool_effect(
-                            idempotency_key=tool_step.idempotency_key,
-                            run_id=run_id,
-                            step_id=tool_step.id,
-                            tool_name=tool_name,
-                            lease_owner=lease_owner,
-                        )
-                        if not won:
-                            if existing_effect is None:
-                                raise AmbiguousSideEffectError(
-                                    f"Side-effecting tool '{tool_name}' could not claim idempotency key '{tool_step.idempotency_key}'"
-                                )
-                            outcome = self._handle_existing_effect(
-                                recorded=existing_effect,
+                        if active_spec.side_effecting:
+                            won, existing_effect = self._claim_tool_effect(
+                                idempotency_key=tool_step.idempotency_key,
                                 run_id=run_id,
-                                tool_step=tool_step,
+                                step_id=tool_step.id,
                                 tool_name=tool_name,
                                 lease_owner=lease_owner,
-                                seq=seq,
+                            )
+                            if not won:
+                                if existing_effect is None:
+                                    raise AmbiguousSideEffectError(
+                                        f"Side-effecting tool '{tool_name}' could not claim idempotency key '{tool_step.idempotency_key}'"
+                                    )
+                                outcome = self._handle_existing_effect(
+                                    recorded=existing_effect,
+                                    run_id=run_id,
+                                    tool_step=tool_step,
+                                    tool_name=tool_name,
+                                    lease_owner=lease_owner,
+                                    seq=seq,
+                                    tokens=total_tokens,
+                                    cost_usd=total_cost_usd,
+                                    started_at=started_at,
+                                )
+                                if isinstance(outcome, Run):
+                                    step_span.set_attribute(
+                                        "durableagent.step.status",
+                                        tool_step.status,
+                                    )
+                                    step_span.set_status(
+                                        Status(StatusCode.ERROR, outcome.error or "ambiguous")
+                                    )
+                                    return outcome
+                                tool_content, seq = outcome
+                                step_span.set_attribute(
+                                    "durableagent.step.status",
+                                    tool_step.status,
+                                )
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tool_call_id,
+                                        "content": tool_content,
+                                    }
+                                )
+                                continue
+                            tool_effect = self.db.get(ToolEffect, tool_step.idempotency_key)
+
+                        result = self.registry.execute(tool_name, parsed_args)
+                    except ToolTimeoutError as exc:
+                        step_span.set_status(Status(StatusCode.ERROR, str(exc)))
+                        if side_effecting:
+                            self._assert_lease_held(run_id, lease_owner)
+                            # Keep tool_effects in 'claimed' state so it is never retried blindly.
+                            tool_step.status = StepStatus.FAILED.value
+                            tool_step.output = {
+                                "error": str(exc),
+                                "error_type": AmbiguousSideEffectError.__name__,
+                                "side_effecting": True,
+                            }
+                            tool_step.last_error = str(exc)
+                            tool_step.finished_at = self._clock()
+                            step_span.set_attribute("durableagent.step.status", tool_step.status)
+                            seq += 1
+                            return self._fail_run(
+                                run_id,
+                                f"Ambiguous timeout for side-effecting tool '{tool_name}': {exc}",
+                                lease_owner=lease_owner,
+                                steps=seq,
                                 tokens=total_tokens,
                                 cost_usd=total_cost_usd,
                                 started_at=started_at,
                             )
-                            if isinstance(outcome, Run):
-                                return outcome
-                            tool_content, seq = outcome
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tool_call_id,
-                                    "content": tool_content,
-                                }
+                        if is_transient_tool_error(exc, side_effecting=False):
+                            if tool_step.attempt < self.tool_retry_policy.max_attempts:
+                                step_span.set_attribute("durableagent.step.status", StepStatus.PENDING.value)
+                                return self._schedule_retry(
+                                    run_id,
+                                    tool_step,
+                                    exc,
+                                    policy=self.tool_retry_policy,
+                                    lease_owner=lease_owner,
+                                    steps=seq,
+                                    tokens=total_tokens,
+                                    cost_usd=total_cost_usd,
+                                    started_at=started_at,
+                                )
+                            step_span.set_attribute("durableagent.step.status", StepStatus.DEAD_LETTER.value)
+                            return self._dead_letter_step_and_run(
+                                run_id,
+                                tool_step,
+                                exc,
+                                lease_owner=lease_owner,
+                                steps=seq + 1,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
                             )
-                            continue
-                        tool_effect = self.db.get(ToolEffect, tool_step.idempotency_key)
-
-                    result = self.registry.execute(tool_name, parsed_args)
-                except ToolTimeoutError as exc:
-                    if side_effecting:
                         self._assert_lease_held(run_id, lease_owner)
-                        # Keep tool_effects in 'claimed' state so it is never retried blindly.
                         tool_step.status = StepStatus.FAILED.value
+                        tool_step.last_error = str(exc)
                         tool_step.output = {
                             "error": str(exc),
-                            "error_type": AmbiguousSideEffectError.__name__,
-                            "side_effecting": True,
+                            "error_type": type(exc).__name__,
+                            "side_effecting": side_effecting,
                         }
+                        tool_content = json.dumps(
+                            {"error": str(exc), "error_type": type(exc).__name__}
+                        )
+                    except ToolError as exc:
+                        step_span.set_status(Status(StatusCode.ERROR, str(exc)))
+                        if is_transient_tool_error(exc, side_effecting=bool(side_effecting)):
+                            if tool_step.attempt < self.tool_retry_policy.max_attempts:
+                                step_span.set_attribute("durableagent.step.status", StepStatus.PENDING.value)
+                                return self._schedule_retry(
+                                    run_id,
+                                    tool_step,
+                                    exc,
+                                    policy=self.tool_retry_policy,
+                                    lease_owner=lease_owner,
+                                    steps=seq,
+                                    tokens=total_tokens,
+                                    cost_usd=total_cost_usd,
+                                    started_at=started_at,
+                                )
+                            step_span.set_attribute("durableagent.step.status", StepStatus.DEAD_LETTER.value)
+                            return self._dead_letter_step_and_run(
+                                run_id,
+                                tool_step,
+                                exc,
+                                lease_owner=lease_owner,
+                                steps=seq + 1,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            )
+                        self._assert_lease_held(run_id, lease_owner)
+                        error_payload = {
+                            "error": str(exc),
+                            "error_type": type(exc).__name__,
+                        }
+                        if tool_effect is not None:
+                            tool_effect.status = ToolEffectStatus.FAILED.value
+                            tool_effect.result = error_payload
+                        tool_step.status = StepStatus.FAILED.value
                         tool_step.last_error = str(exc)
-                        tool_step.finished_at = self._clock()
-                        seq += 1
-                        return self._fail_run(
-                            run_id,
-                            f"Ambiguous timeout for side-effecting tool '{tool_name}': {exc}",
-                            lease_owner=lease_owner,
-                            steps=seq,
-                            tokens=total_tokens,
-                            cost_usd=total_cost_usd,
-                            started_at=started_at,
-                        )
-                    if is_transient_tool_error(exc, side_effecting=False):
-                        if tool_step.attempt < self.tool_retry_policy.max_attempts:
-                            return self._schedule_retry(
-                                run_id,
-                                tool_step,
-                                exc,
-                                policy=self.tool_retry_policy,
-                                lease_owner=lease_owner,
-                                steps=seq,
-                                tokens=total_tokens,
-                                cost_usd=total_cost_usd,
-                                started_at=started_at,
-                            )
-                        return self._dead_letter_step_and_run(
-                            run_id,
-                            tool_step,
-                            exc,
-                            lease_owner=lease_owner,
-                            steps=seq + 1,
-                            tokens=total_tokens,
-                            cost_usd=total_cost_usd,
-                            started_at=started_at,
-                        )
-                    self._assert_lease_held(run_id, lease_owner)
-                    tool_step.status = StepStatus.FAILED.value
-                    tool_step.last_error = str(exc)
-                    tool_step.output = {
-                        "error": str(exc),
-                        "error_type": type(exc).__name__,
-                        "side_effecting": side_effecting,
-                    }
-                    tool_content = json.dumps(
-                        {"error": str(exc), "error_type": type(exc).__name__}
-                    )
-                except ToolError as exc:
-                    if is_transient_tool_error(exc, side_effecting=bool(side_effecting)):
-                        if tool_step.attempt < self.tool_retry_policy.max_attempts:
-                            return self._schedule_retry(
-                                run_id,
-                                tool_step,
-                                exc,
-                                policy=self.tool_retry_policy,
-                                lease_owner=lease_owner,
-                                steps=seq,
-                                tokens=total_tokens,
-                                cost_usd=total_cost_usd,
-                                started_at=started_at,
-                            )
-                        return self._dead_letter_step_and_run(
-                            run_id,
-                            tool_step,
-                            exc,
-                            lease_owner=lease_owner,
-                            steps=seq + 1,
-                            tokens=total_tokens,
-                            cost_usd=total_cost_usd,
-                            started_at=started_at,
-                        )
-                    self._assert_lease_held(run_id, lease_owner)
-                    error_payload = {
-                        "error": str(exc),
-                        "error_type": type(exc).__name__,
-                    }
-                    if tool_effect is not None:
-                        tool_effect.status = ToolEffectStatus.FAILED.value
-                        tool_effect.result = error_payload
-                    tool_step.status = StepStatus.FAILED.value
-                    tool_step.last_error = str(exc)
-                    tool_step.output = {
-                        **error_payload,
-                        "side_effecting": side_effecting,
-                    }
-                    tool_content = json.dumps(error_payload)
-                else:
-                    self._assert_lease_held(run_id, lease_owner)
-                    if tool_effect is not None:
-                        tool_effect.status = ToolEffectStatus.COMPLETED.value
-                        tool_effect.result = result
-                    tool_step.status = StepStatus.COMPLETED.value
-                    tool_step.output = {
-                        "result": result,
-                        "side_effecting": side_effecting,
-                    }
-                    tool_content = json.dumps(result, default=str)
+                        tool_step.output = {
+                            **error_payload,
+                            "side_effecting": side_effecting,
+                        }
+                        tool_content = json.dumps(error_payload)
+                    else:
+                        self._assert_lease_held(run_id, lease_owner)
+                        if tool_effect is not None:
+                            tool_effect.status = ToolEffectStatus.COMPLETED.value
+                            tool_effect.result = result
+                        tool_step.status = StepStatus.COMPLETED.value
+                        tool_step.output = {
+                            "result": result,
+                            "side_effecting": side_effecting,
+                        }
+                        tool_content = json.dumps(result, default=str)
 
-                tool_step.finished_at = self._clock()
+                    step_span.set_attribute("durableagent.step.status", tool_step.status)
+                    tool_step.finished_at = self._clock()
                 seq += 1
                 self._update_budget_used(
                     run_id,
@@ -1301,127 +1412,150 @@ class AgentRunner:
         total_cost_usd: float,
         started_at: datetime,
     ) -> tuple[str | None, list[dict[str, Any]], tuple[int, int, float] | Run]:
-        try:
-            response = self.llm_client.chat_completion(
-                messages,
-                model=model,
-                tools=openai_tools or None,
-            )
-        except Exception as exc:
-            if is_transient_llm_error(exc):
-                if llm_step.attempt < self.llm_retry_policy.max_attempts:
+        with self._tracer.start_as_current_span(
+            "durableagent.step.llm",
+            attributes={
+                "durableagent.run_id": str(run_id),
+                "durableagent.step_id": str(llm_step.id),
+                "durableagent.step.seq": seq,
+                "durableagent.step.type": StepType.LLM.value,
+                "durableagent.step.attempt": llm_step.attempt,
+                "durableagent.step.idempotency_key": llm_step.idempotency_key,
+                "gen_ai.request.model": model,
+            },
+        ) as step_span:
+            llm_step.span_id = format_span_id(step_span.get_span_context().span_id)
+            try:
+                response = self.llm_client.chat_completion(
+                    messages,
+                    model=model,
+                    tools=openai_tools or None,
+                )
+            except Exception as exc:
+                step_span.set_status(Status(StatusCode.ERROR, str(exc)))
+                if is_transient_llm_error(exc):
+                    if llm_step.attempt < self.llm_retry_policy.max_attempts:
+                        step_span.set_attribute("durableagent.step.status", StepStatus.PENDING.value)
+                        return (
+                            None,
+                            [],
+                            self._schedule_retry(
+                                run_id,
+                                llm_step,
+                                exc,
+                                policy=self.llm_retry_policy,
+                                lease_owner=lease_owner,
+                                steps=seq,
+                                tokens=total_tokens,
+                                cost_usd=total_cost_usd,
+                                started_at=started_at,
+                            ),
+                        )
+                    step_span.set_attribute("durableagent.step.status", StepStatus.DEAD_LETTER.value)
                     return (
                         None,
                         [],
-                        self._schedule_retry(
+                        self._dead_letter_step_and_run(
                             run_id,
                             llm_step,
                             exc,
-                            policy=self.llm_retry_policy,
                             lease_owner=lease_owner,
-                            steps=seq,
+                            steps=seq + 1,
                             tokens=total_tokens,
                             cost_usd=total_cost_usd,
                             started_at=started_at,
                         ),
                     )
+
+                self._assert_lease_held(run_id, lease_owner)
+                llm_step.status = StepStatus.FAILED.value
+                llm_step.last_error = str(exc)
+                llm_step.output = {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
+                llm_step.finished_at = self._clock()
+                step_span.set_attribute("durableagent.step.status", llm_step.status)
+                seq += 1
                 return (
                     None,
                     [],
-                    self._dead_letter_step_and_run(
+                    self._fail_run(
                         run_id,
-                        llm_step,
-                        exc,
+                        f"LLM call failed: {exc}",
                         lease_owner=lease_owner,
-                        steps=seq + 1,
+                        steps=seq,
                         tokens=total_tokens,
                         cost_usd=total_cost_usd,
                         started_at=started_at,
                     ),
                 )
 
-            self._assert_lease_held(run_id, lease_owner)
-            llm_step.status = StepStatus.FAILED.value
-            llm_step.last_error = str(exc)
+            if not response.choices:
+                self._assert_lease_held(run_id, lease_owner)
+                llm_step.status = StepStatus.FAILED.value
+                llm_step.last_error = "LLM returned no choices"
+                llm_step.output = {"error": "LLM returned no choices"}
+                llm_step.finished_at = self._clock()
+                step_span.set_status(Status(StatusCode.ERROR, "LLM returned no choices"))
+                step_span.set_attribute("durableagent.step.status", llm_step.status)
+                seq += 1
+                return (
+                    None,
+                    [],
+                    self._fail_run(
+                        run_id,
+                        "LLM returned no choices",
+                        lease_owner=lease_owner,
+                        steps=seq,
+                        tokens=total_tokens,
+                        cost_usd=total_cost_usd,
+                        started_at=started_at,
+                    ),
+                )
+
+            choice = response.choices[0]
+            assistant_message = choice.message
+            content = assistant_message.content
+            serialized_tool_calls = _serialize_tool_calls(
+                list(assistant_message.tool_calls or [])
+            )
+            usage = response.usage
+            turn_tokens = (
+                int(usage.total_tokens)
+                if usage is not None and usage.total_tokens is not None
+                else 0
+            )
+            turn_cost_usd = self._compute_turn_cost_usd(usage, turn_tokens)
+
+            step_span.set_attribute("gen_ai.usage.total_tokens", turn_tokens)
+            step_span.set_attribute("durableagent.step.cost_usd", round(turn_cost_usd, 10))
+            step_span.set_attribute("durableagent.step.status", StepStatus.COMPLETED.value)
+
+            cancel_requested = self._assert_lease_and_read_cancel(run_id, lease_owner)
+            llm_step.status = StepStatus.COMPLETED.value
             llm_step.output = {
-                "error": str(exc),
-                "error_type": type(exc).__name__,
+                "content": content,
+                "tool_calls": serialized_tool_calls,
+                "finish_reason": choice.finish_reason,
+                "usage": {
+                    "total_tokens": turn_tokens,
+                    "cost_usd": round(turn_cost_usd, 10),
+                },
             }
             llm_step.finished_at = self._clock()
             seq += 1
-            return (
-                None,
-                [],
-                self._fail_run(
-                    run_id,
-                    f"LLM call failed: {exc}",
-                    lease_owner=lease_owner,
-                    steps=seq,
-                    tokens=total_tokens,
-                    cost_usd=total_cost_usd,
-                    started_at=started_at,
-                ),
+            total_tokens += turn_tokens
+            total_cost_usd = round(total_cost_usd + turn_cost_usd, 10)
+            self._update_budget_used(
+                run_id,
+                lease_owner=lease_owner,
+                steps=seq,
+                tokens=total_tokens,
+                cost_usd=total_cost_usd,
+                started_at=started_at,
             )
-
-        if not response.choices:
-            self._assert_lease_held(run_id, lease_owner)
-            llm_step.status = StepStatus.FAILED.value
-            llm_step.last_error = "LLM returned no choices"
-            llm_step.output = {"error": "LLM returned no choices"}
-            llm_step.finished_at = self._clock()
-            seq += 1
-            return (
-                None,
-                [],
-                self._fail_run(
-                    run_id,
-                    "LLM returned no choices",
-                    lease_owner=lease_owner,
-                    steps=seq,
-                    tokens=total_tokens,
-                    cost_usd=total_cost_usd,
-                    started_at=started_at,
-                ),
-            )
-
-        choice = response.choices[0]
-        assistant_message = choice.message
-        content = assistant_message.content
-        serialized_tool_calls = _serialize_tool_calls(
-            list(assistant_message.tool_calls or [])
-        )
-        usage = response.usage
-        turn_tokens = (
-            int(usage.total_tokens)
-            if usage is not None and usage.total_tokens is not None
-            else 0
-        )
-        turn_cost_usd = self._compute_turn_cost_usd(usage, turn_tokens)
-
-        cancel_requested = self._assert_lease_and_read_cancel(run_id, lease_owner)
-        llm_step.status = StepStatus.COMPLETED.value
-        llm_step.output = {
-            "content": content,
-            "tool_calls": serialized_tool_calls,
-            "finish_reason": choice.finish_reason,
-            "usage": {
-                "total_tokens": turn_tokens,
-                "cost_usd": round(turn_cost_usd, 10),
-            },
-        }
-        llm_step.finished_at = self._clock()
-        seq += 1
-        total_tokens += turn_tokens
-        total_cost_usd = round(total_cost_usd + turn_cost_usd, 10)
-        self._update_budget_used(
-            run_id,
-            lease_owner=lease_owner,
-            steps=seq,
-            tokens=total_tokens,
-            cost_usd=total_cost_usd,
-            started_at=started_at,
-        )
-        self.db.commit()
+            self.db.commit()
 
         if cancel_requested:
             return (

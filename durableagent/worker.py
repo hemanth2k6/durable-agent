@@ -70,11 +70,14 @@ def claim_next_run(
         session.rollback()
         return None
 
+    is_takeover = run.status == RunStatus.RUNNING.value and run.lease_expires_at is not None
     run.status = RunStatus.RUNNING.value
     run.lease_owner = worker_id
     run.heartbeat_at = current_time
     run.lease_expires_at = expires_at
     run.next_attempt_at = None
+    if is_takeover:
+        run.lease_takeovers = (run.lease_takeovers or 0) + 1
     if run.started_at is None:
         run.started_at = current_time
     session.commit()
@@ -120,11 +123,14 @@ def claim_run_by_id(
                 f"Run {run_id} is backing off until {retry_at.isoformat()}"
             )
 
+    is_takeover = run.status == RunStatus.RUNNING.value and run.lease_expires_at is not None
     run.status = RunStatus.RUNNING.value
     run.lease_owner = worker_id
     run.heartbeat_at = current_time
     run.lease_expires_at = expires_at
     run.next_attempt_at = None
+    if is_takeover:
+        run.lease_takeovers = (run.lease_takeovers or 0) + 1
     if run.started_at is None:
         run.started_at = current_time
     session.commit()
