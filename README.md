@@ -2,7 +2,7 @@
 
 A durable agent runtime built with Python, FastAPI, PostgreSQL, SQLAlchemy 2.0, Alembic, and Docker Compose. LLM calls go through an OpenAI-compatible LLM Gateway configured via environment variables.
 
-## Status: Phase 5
+## Status: Phase 6 (Complete)
 
 Implemented in Phase 1:
 
@@ -92,6 +92,18 @@ Implemented in Phase 5:
 - **Minimal run timeline UI** (`GET /`, `GET /ui`, `durableagent/ui.py`)
   - Self-contained HTML/JS timeline showing step inputs/outputs, cost, latency, trace/span IDs, SSE live updates, Replay, Approve/Reject, and Cancel actions
 
+Implemented in Phase 6:
+
+- **Load & recovery benchmark** ([scripts/load_test.py](scripts/load_test.py))
+  - Spawns real `python -m durableagent.worker` OS processes against PostgreSQL 16 and an embedded OpenAI-compatible mock HTTP gateway
+  - Measures 200-run concurrent throughput (`FOR UPDATE SKIP LOCKED`), step/run latencies, and `SIGKILL` lease-takeover recovery time
+- **Architecture documentation** ([docs/architecture.md](docs/architecture.md))
+  - Covers component topology, `SELECT ... FOR UPDATE SKIP LOCKED` lease protocol, heartbeat fencing, run state machine, write-ahead + `tool_effects` idempotency guarantees, and failure modes
+- **Production Dockerfile & Azure free-tier deploy guide** ([Dockerfile](Dockerfile), [.dockerignore](.dockerignore), [docs/deploy-azure.md](docs/deploy-azure.md))
+  - Multi-stage non-root Dockerfile whose default `runtime` stage excludes `pytest`, `ruff`, and `tests/` (`dev` target used by Docker Compose)
+  - Azure CLI guide for Azure Database for PostgreSQL Flexible Server (`Standard_B1ms` 12-month free tier) + Azure Container Apps Consumption plan (with free-grant math for always-on workers and 35-connection pool limits)
+- **Linting** (`ruff check .` configured in [pyproject.toml](pyproject.toml))
+
 Note: `POST /runs` enqueues a `pending` run for worker processes to pick up; `POST /runs/{run_id}/execute` remains available for synchronous local execution.
 
 ## Configuration
@@ -135,11 +147,12 @@ docker compose up -d --build
 
 The API container runs `alembic upgrade head` on startup and serves on `http://localhost:8080` (interactive docs at `http://localhost:8080/docs`).
 
-## Running Tests
+## Running Tests & Lint
 
 Run against PostgreSQL inside Docker Compose:
 
 ```bash
+docker compose exec -T api ruff check .
 docker compose exec -T db psql -U durableagent -d postgres -c "CREATE DATABASE durableagent_test;"
 docker compose exec -T -e TEST_DATABASE_URL=postgresql+psycopg://durableagent:durableagent@db:5432/durableagent_test api pytest
 docker compose exec -T db psql -U durableagent -d postgres -c "DROP DATABASE durableagent_test;"
@@ -150,6 +163,44 @@ Or run directly with SQLite (when `TEST_DATABASE_URL` is unset):
 ```bash
 pytest
 ```
+
+## Load Test & Recovery Benchmarks
+
+Measured in Docker Compose against PostgreSQL 16 with 3 real `python -m durableagent.worker` OS processes and the embedded local OpenAI-compatible mock gateway (`scripts/load_test.py`, 2 LLM turns + 1 `calculator` tool step = 3 steps per run, `5 ms` simulated LLM latency per turn). Actual throughput with a live LLM gateway will be bounded by gateway latency and rate limits.
+
+Reproduce:
+
+```bash
+docker compose exec -T db psql -U durableagent -d durableagent -c "CREATE DATABASE durableagent_loadtest;"
+docker compose exec -T -e DATABASE_URL=postgresql+psycopg://durableagent:durableagent@db:5432/durableagent_loadtest api alembic upgrade head
+docker compose exec -T -e DATABASE_URL=postgresql+psycopg://durableagent:durableagent@db:5432/durableagent_loadtest api python scripts/load_test.py --runs 200 --workers 3 --llm-latency-ms 5
+docker compose exec -T db psql -U durableagent -d durableagent -c "DROP DATABASE durableagent_loadtest;"
+```
+
+### Throughput (200 concurrent runs, 3 workers, 600 steps)
+
+| Metric | Value |
+| --- | --- |
+| Wall-clock time | `7.671 s` |
+| Run throughput | `26.07 runs/s` |
+| Step throughput | `78.21 steps/s` |
+| Completed / failed | `200 / 0` |
+| Duplicate step seqs / lease takeovers | `0 / 0` |
+| Exec latency (`started_at` -> `finished_at`) | min `70.29 ms`, p50 `76.48 ms`, p95 `92.50 ms`, p99 `694.41 ms`, max `737.55 ms` |
+| End-to-end latency (`created_at` -> `finished_at`, 200-run burst) | min `1742.11 ms`, p50 `4665.76 ms`, p95 `7338.29 ms`, p99 `7540.21 ms`, max `7620.92 ms` |
+
+### Worker Crash Recovery (`SIGKILL` mid-LLM call, 3 workers)
+
+Config: `lease_seconds=2.0`, `heartbeat_interval_seconds=0.5`, `poll_interval_seconds=0.05`.
+
+| Metric | Value |
+| --- | --- |
+| Killed worker -> takeover worker | `lt-rec-1` -> `lt-rec-0` |
+| Kill -> lease takeover | `1.952 s` |
+| Kill -> run completion | `2.604 s` |
+| `lease_takeovers` | `1` |
+| Final status / completed steps | `completed` / `3` |
+| Step attempts by `seq` | `{0: 2, 1: 1, 2: 1}` (in-flight step 0 retried; steps 1–2 ran once) |
 
 ## Example Requests
 
