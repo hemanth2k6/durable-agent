@@ -175,6 +175,16 @@ class Run(Base):
     next_attempt_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    lease_takeovers: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    replayed_from_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("runs.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     lease_owner: Mapped[str | None] = mapped_column(
         String(255), nullable=True, index=True
     )
@@ -247,6 +257,7 @@ class Step(Base):
     )
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    span_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     approval_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     approved_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     approval_note: Mapped[str | None] = mapped_column(Text, nullable=True)
