@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: float = 0.5
     worker_lease_seconds: float = 30.0
     worker_heartbeat_interval_seconds: float = 5.0
+    otel_service_name: str = "durableagent"
+    otel_exporter: str = "none"
     app_env: str = "development"
     log_level: str = "INFO"
 
